@@ -8,10 +8,10 @@ This document is the high-level orientation: the project layout, the LLM
 providers, the components inside the application, and the user-facing features.
 For the *why* behind the design (ports & adapters, the pipeline, the patterns),
 see [`docs/explanation/architecture.md`](docs/explanation/architecture.md); for
-the decisions that are settled, see [`CLAUDE.md`](CLAUDE.md). Per-capability
+the decisions that are settled, see [`AGENTS.md`](AGENTS.md). Per-capability
 behavior lives in the living specs under [`openspec/specs/`](openspec/specs/),
 each requirement bound to the code it describes by ast-grep anchors (see
-"Living specs" in `CLAUDE.md`).
+"Living specs" in `AGENTS.md`).
 
 ## Design in one breath
 
@@ -33,11 +33,11 @@ noticing — and tests inject fakes instead of patching.
    │        → fan-out per lens (preset: fast=4      │
    │          calls / full=9; one global pool,      │
    │          cached preamble+diff prefix) → parse  │
-   │        → merge/dedupe → reflect → filter       │
+   │  → merge/dedupe → reflect → arbitrate → filter │
    └───────┬───────────────────────────┬───────────┘
            │ ProviderClient            │ ReviewGateway
            ▼                           ▼
-   providers/ (litellm)        github/ · gitlab/ · gitea/
+   providers/ (litellm)        github/ · gitlab/ · gitea/ · azure_devops/
            │                    (REST)  ·  local/ (git)
            │                           │
            ▼                           ▼
@@ -54,12 +54,13 @@ review a change on any of the three hosts.
 
 ```
 lgtmaybe/
-├── src/lgtmaybe/            # the application (≈3.2k LOC)
+├── src/lgtmaybe/            # the application
 │   ├── __main__.py          # `python -m lgtmaybe` / Docker ENTRYPOINT → Click CLI
 │   │
 │   ├── core/                # the hexagon's centre — no outward dependencies
 │   │   ├── ports.py         #   ProviderClient · ReviewGateway · Supports* · ReviewEngine
 │   │   ├── models.py        #   pydantic data contracts (ReviewConfig, ReviewFinding, …)
+│   │   ├── schemas.py       #   output envelopes of the auxiliary model calls (describe, triage, …)
 │   │   ├── forge.py         #   which code host: Forge · PRLocator · URL parsing · tokens
 │   │   ├── diffparse.py     #   unified-diff primitives (file split, hunk headers)
 │   │   ├── diff.py          #   commentable-line index · is_reviewable() skip filter
@@ -69,13 +70,27 @@ lgtmaybe/
 │   │
 │   ├── engine/              # the review pipeline (adapter-agnostic)
 │   │   ├── engine.py        #   LLMReviewEngine — orchestrates every stage
+│   │   ├── stages.py        #   the preparation stages, one function each (redact → batch)
+│   │   ├── lenses.py        #   the lens set one review fans out over
+│   │   ├── run.py           #   per-run settings, state and ceilings every call shares
+│   │   ├── recovery.py      #   the truncation ladder and the rescue wave
+│   │   ├── notices.py       #   the summary's notices, summary line and hidden markers
 │   │   ├── redact.py        #   scrub secrets from the diff before egress
 │   │   ├── injection.py     #   prompt-injection defense + delimiter break-out guard
 │   │   ├── compress.py      #   token-aware batching + hunk context expansion
 │   │   ├── prompt.py        #   per-category system prompts (OWASP checklist, etc.)
 │   │   ├── parse.py         #   lenient JSON → ReviewFinding parsing; names the failure shape
 │   │   ├── repair.py        #   one reformat re-ask at a reply that would not parse
-│   │   └── reflect.py       #   self-reflection pass that drops low-confidence findings
+│   │   ├── reflect.py       #   self-reflection pass that drops low-confidence findings
+│   │   └── conflicts.py     #   drops a finding whose advice opposes a higher-ranked one
+│   │
+│   ├── features/            # what we post beside the review; imports engine/, never the reverse
+│   │   ├── describe.py      #   PR description + the one-call scaffold the others share
+│   │   ├── diagram.py       #   change diagrams (structure and sequence)
+│   │   ├── high_impact.py   #   the overview's High Impact Areas section
+│   │   ├── overview.py      #   the change overview comment that composes them
+│   │   ├── labels.py        #   review-effort, security, splitting and risk labels
+│   │   └── validate.py      #   follow-up validation of earlier findings at a new head
 │   │
 │   ├── providers/           # LLM adapter (the ProviderClient side)
 │   │   ├── litellm_provider.py  # litellm wrapper: retries (tenacity) + fallback
@@ -83,11 +98,12 @@ lgtmaybe/
 │   │   ├── credentials.py   #   chain-of-responsibility credential resolver
 │   │   └── constants.py     #   shared provider defaults (e.g. ollama base URL)
 │   │
-│   ├── github/              # GitHub adapter (a ReviewGateway) — the complete one
-│   │   ├── rest_gateway.py  #   fetch PR context · post review · in-thread replies
+│   ├── github/              # GitHub adapter (a ReviewGateway)
+│   │   ├── rest_gateway.py  #   fetch PR context · post review · resolve threads
 │   │   └── checkout.py      #   read-only base-branch clone for symbol resolution
 │   ├── gitlab/              # GitLab adapter — discussions, REST thread resolution
 │   ├── gitea/               # Gitea adapter — immutable reviews, pre-post de-dupe
+│   ├── azure_devops/        # Azure DevOps adapter: diff built from file contents, threads
 │   │
 │   ├── lenses/              # bundled opt-in lens packs (design/robustness/interface/frontend), loaded via pack:<name>
 │   ├── local/               # local-mode adapter: build a PRContext from `git`
@@ -95,8 +111,11 @@ lgtmaybe/
 │   │   ├── loader.py        #   merge layers → ReviewConfig
 │   │   └── store.py         #   ~/.config/lgtmaybe user config (never stores keys)
 │   │
-│   └── cli/                 # Click entrypoints + wiring
-│       ├── __init__.py      #   execute_* logic; wires real adapters into the engine
+│   ├── review.py            # the review use case: run_review · run_describe · run_diagram
+│   │                        #   over injected ports; imports nothing from cli/
+│   │
+│   └── cli/                 # Click entrypoints + wiring (the composition root)
+│       ├── __init__.py      #   execute_* logic; builds real adapters, calls review.py
 │       ├── commands.py      #   command + option declarations (review/diagram/comment/action/config)
 │       ├── slash.py         #   /review /improve /ask /describe /diagram slash commands
 │       ├── runtime.py       #   per-invocation options bag (creds, PR URL)
@@ -108,11 +127,13 @@ lgtmaybe/
 ├── examples/workflows/      # one ready-to-copy GitHub workflow per model provider
 ├── examples/gitlab/         # ready-to-copy .gitlab-ci.yml
 ├── examples/gitea/          # ready-to-copy Gitea Actions workflow
+├── examples/forgejo/        # ready-to-copy Forgejo Actions workflow
+├── examples/azure-devops/   # ready-to-copy azure-pipelines.yml
 │
 ├── action.yml              # composite Action: keyless OIDC/WIF auth → docker run GHCR image
 ├── Dockerfile              # lean runtime image (uv sync --no-dev --frozen)
 ├── pyproject.toml          # package metadata, deps, ruff/mypy/pytest config (the CI gate)
-├── CLAUDE.md               # settled decisions for contributors/agents
+├── AGENTS.md               # settled decisions for contributors/agents
 └── ARCHITECTURE.md         # this file
 ```
 
@@ -128,6 +149,7 @@ backends, each with its own native auth (resolved by the credential chain in
 | `anthropic`  | `anthropic/`   | API key (`--api-key` / `ANTHROPIC_API_KEY`)                       |
 | `openrouter` | `openrouter/`  | API key (`--api-key` / `OPENROUTER_API_KEY`)                      |
 | `zai`        | `zai/`         | API key (`--api-key` / `ZAI_API_KEY`); optional `api_base` for the China / coding-plan endpoint |
+| `chatgpt`    | `chatgpt/`     | ChatGPT Plus/Pro subscription: an OAuth token from `lgtmaybe login chatgpt`, stored and refreshed by litellm; local only |
 | `bedrock`    | `bedrock/`     | **ambient AWS creds** (GitHub OIDC role or local `~/.aws`) — no static key |
 | `vertex`     | `vertex_ai/`   | **ambient GCP creds** (Workload Identity Federation or local ADC) — no static key |
 | `azure`      | `azure/`       | API key **or** keyless Azure AD/Entra token (OIDC); needs the resource endpoint |
@@ -150,14 +172,15 @@ resolved forge to its adapter.
 | GitHub | `/pull/42` | `GITHUB_TOKEN` | `lgtmaybe action` (GitHub Actions) |
 | GitLab | `/-/merge_requests/42` | `GITLAB_TOKEN` | `lgtmaybe gitlab-ci` (CI_* vars) |
 | Gitea | `/pulls/42` | `GITEA_TOKEN` | `lgtmaybe action` (same runtime as GitHub) |
+| Azure DevOps | `/_git/repo/pullrequest/42` | `AZURE_DEVOPS_TOKEN` or `SYSTEM_ACCESSTOKEN` | `lgtmaybe azure-pipelines` (SYSTEM_* vars) |
 
 `ReviewGateway` requires only three methods — fetch context, post a review, post
 a comment. Everything richer (incremental review, thread resolution, labels,
-checks, feedback, file reads) is an optional `Supports*` protocol the CLI probes
-for and skips when absent. That is what lets an adapter be **honest** about what
-its host cannot do rather than failing at run time: Gitea claims neither
-incremental review nor thread resolution, and GitLab claims thread resolution
-but not (yet) incremental.
+checks, feedback, file reads) is an optional `Supports*` protocol that the
+review use case (`review.py`) and the CLI probe for and skip when absent. That
+is what lets an adapter be **honest** about what its host cannot do rather than
+failing at run time: Gitea claims neither incremental review nor thread
+resolution, GitLab claims both, and Azure DevOps claims neither yet.
 
 The engine never sees a gateway at all — it takes a `PRContext` and returns
 findings — which is why `local/` can produce one from `git` with no host
@@ -171,16 +194,21 @@ involved.
 - **Models** (`models.py`): frozen pydantic contracts with `extra="forbid"` —
   `ReviewConfig`, `ReviewFinding`/`ReviewResult`, `ProviderResult`, `PRContext`,
   the `Severity`/`ReviewCategory`/`Provider` enums, and the reflection envelope.
+- **Output schemas** (`schemas.py`): the structured-output envelopes of the
+  auxiliary model calls (describe, diagram, high impact, triage, `/ask`
+  answers), kept apart from the review contracts.
 - **Diff primitives** (`diffparse.py`) and **secret-safe structured logging**
   (`logging.py`).
 
 **Engine (`engine/`)** — the pipeline, as composable stages:
 `redact → split per file → drop non-reviewable → file-cap → expand hunks with
 budget-scaled context → batch to token budget → fan out one call per review
-lens → parse → merge & dedupe → self-reflect → filter by severity →
+lens → parse → merge & dedupe → self-reflect → arbitrate opposing advice →
+filter by severity →
 findings + summary`. The lens set follows the `preset` — `fast` (default)
-covers seven code-focused categories in four calls when the pool can overlap
-work, or three combined calls with one worker; `full` runs all nine — and every
+covers the ten everyday categories in five calls (security, correctness, code
+health, artefacts, architecture) on every provider; `full` runs one call per
+category — and every
 (batch, lens) call shares one pool (`max_concurrency`: 8 cloud, 1
 ollama/openai-compatible) with a cacheable preamble-plus-diff prompt prefix on
 anthropic/bedrock. A soft whole-review deadline (`max_review_seconds`) degrades
@@ -188,6 +216,12 @@ an overrunning review to partial-with-a-notice, and every stage and model call
 is timed (`--profile` prints the breakdown). It fails loud
 (`ReviewIncompleteError`) rather than report a false "clean" when every model
 call fails.
+
+**Features (`features/`)**: the comments and labels posted beside the review.
+Each has its own model call or its own derived output, and the review pipeline
+needs none of them. Imports go one way: a feature may use the engine's public
+helpers (redaction, injection wrappers, the parser, the risk verdict), and no
+engine module imports `features/` (`tests/test_code_quality.py` holds that line).
 
 **Provider adapter (`providers/`)** — strategy + factory over litellm, with the
 credential chain of responsibility and a provider-aware timeout (ollama gets a
@@ -207,7 +241,18 @@ minified, vendored, generated, binary).
 repo `.lgtmaybe.yml` → CLI flags / Action inputs); the user store deliberately
 refuses to persist API keys.
 
-**CLI (`cli/`)** — the Click surface: `review` (local), `diagram` (the local change
+**Review use case (`review.py`)** — the application layer. `run_review` owns
+what one pull-request review run does: incremental scoping, the whole-PR risk
+assessment, learned feedback, the watermark and diff fingerprint, labels and the
+merge-gate check run, the posting order, and diagram completion. `run_describe`
+and `run_diagram` do the same for the describe and overview comments. Every
+function takes its gateway, engine and provider as arguments and imports nothing
+from `cli/`, so the MCP server, the eval harness or a library caller can drive
+the same flow without copying it.
+
+**CLI (`cli/`)** — the composition root: it resolves flags, environment and
+config, builds the real adapters (`build_review_context`), and calls the review
+use case. The Click surface: `review` (local), `diagram` (the local change
 overview — description, high impact areas, structure and sequence), `comment`
 (issue_comment slash commands), `action` (the
 container entrypoint that routes by event), and a `config` group. Slash commands
@@ -216,12 +261,11 @@ engine/provider.
 
 ## Features
 
-**Review intelligence** — nine review lenses, fanned out per the `preset`:
-`fast` (default) covers seven in four concurrent calls when parallelism is
-available — security, correctness flow/intent, correctness state/lifecycle, and
-merged code health — while a single-worker provider keeps correctness combined
-for three calls. `full` restores tests and documentation and runs each lens as
-its own focused call with a lens-matched worked example. Findings from every
+**Review intelligence** — ten everyday review lenses, fanned out per the
+`preset`: `fast` (default) covers them in five calls on every provider —
+security, correctness (stated intent folded in), code health, artefacts (tests
+and documentation), and architecture. `full` runs each lens as its own focused
+call with a lens-matched worked example. Findings from every
 call are merged & de-duped:
 - **Security** — OWASP-aligned checklist: injection, XSS, CSRF/open redirect,
   hardcoded secrets, broken authn/authz (incl. JWT pitfalls), path traversal,
@@ -250,8 +294,12 @@ call are merged & de-duped:
 - **Ponytail** — the "lazy senior dev" lens (the best code is the code you never
   wrote): needless code (YAGNI), reinventing the standard library, code that could
   be far shorter, premature configurability (restrained, `info`/`medium`).
+- **Architecture** — decisions expensive to reverse that the diff can prove: a
+  dependency pointing outward across an existing boundary, code reaching across
+  one, an implementation breaking a shown base contract. Each finding opens with
+  a change scenario (restrained, `info`/`medium`).
 
-**Custom lenses (BYO)** — beyond the nine built-ins, users define their own
+**Custom lenses (BYO)** — beyond the built-ins, users define their own
 lenses in trusted config (`extra_lenses` inline, or skill files via the loader's
 `lens_paths`). Each `CustomLens` (`id` + `instructions`, optional `title` and a
 worked `example_diff`/`example_finding`) is fanned out as its own focused call
@@ -261,8 +309,8 @@ prompt, so it must come from config you control, never PR-author content.
 **Output & posting** — structured findings (path, line, severity, title, body,
 optional suggestion). On GitHub: inline comments on the exact changed line + one
 summary naming the model, updated idempotently (no duplicates), with a 👍 **LGTM!**
-on a clean PR. On the CLI: `human`, `json`, or `agent` (instructions an AI coding
-agent can apply) formats.
+on a clean PR. On the CLI: `human`, `json`, `agent` (instructions an AI coding
+agent can apply), or `sarif` (a SARIF 2.1.0 log for code scanning) formats.
 
 **Reviewer hardening** (so a malicious PR can't subvert the reviewer):
 - **Fork safety** — runs on `pull_request_target` for secrets but never checks
@@ -284,7 +332,9 @@ deadline (`max_review_seconds`) that degrades an overrunning run to partial
 results with an explicit notice (a SIGINT/SIGTERM from a cancelled or
 timed-out CI job winds the run down the same way), a self-reflection pass to cut
 false positives (toggle with `--no-reflect`; its verdicts carry a 0–10
-confidence score, filtered by `min_confidence`), and loud failure surfacing (a
+confidence score, filtered by `min_confidence`, default 5; broad verdicts
+outside intent, spec and feature-completeness are dropped and counted,
+`drop_broad_findings`), and loud failure surfacing (a
 "review failed" comment + non-zero exit) rather than silent passes. Every
 stage and model call is timed; `--profile` prints the breakdown.
 

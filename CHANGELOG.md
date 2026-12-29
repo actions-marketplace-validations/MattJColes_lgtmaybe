@@ -1,5 +1,856 @@
 # Changelog
 
+## [4.13.2](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.13.1...lgtmaybe-v4.13.2) (2026-12-28)
+
+
+### Documentation
+
+* simplify first reviews and organise guides by task ([#1136](https://github.com/MattJColes/lgtmaybe/issues/1136)) ([be5837f](https://github.com/MattJColes/lgtmaybe/commit/be5837f5d4e04955535c4236c1d43e393a096741))
+
+## [4.13.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.13.0...lgtmaybe-v4.13.1) (2026-12-28)
+
+
+### Dependencies
+
+* bump the python-dependencies group with 7 updates ([#1133](https://github.com/MattJColes/lgtmaybe/issues/1133)) ([3b51673](https://github.com/MattJColes/lgtmaybe/commit/3b516734e5cda81b78765869bca3bb3d0af75bfd))
+
+## [4.13.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.12.0...lgtmaybe-v4.13.0) (2026-12-27)
+
+
+### Features
+
+* **spec:** read linked issues in the default spec lens ([#1124](https://github.com/MattJColes/lgtmaybe/issues/1124)) ([babe809](https://github.com/MattJColes/lgtmaybe/commit/babe80913c9994f46b08e3c18ab9ab85e4dd9f59)), refs [#1121](https://github.com/MattJColes/lgtmaybe/issues/1121)
+
+
+### Bug Fixes
+
+* **spec:** keep opening lines of oversized deferred sections ([#1130](https://github.com/MattJColes/lgtmaybe/issues/1130)) ([6819995](https://github.com/MattJColes/lgtmaybe/commit/681999582605835bc4674b8038f42b8d99061cc1))
+* **spec:** preserve deferred scope and cap issue-only findings at medium ([#1129](https://github.com/MattJColes/lgtmaybe/issues/1129)) ([f4c6c61](https://github.com/MattJColes/lgtmaybe/commit/f4c6c61e2b85fefdb08382442f4027043c60b862))
+* **spec:** preserve explicit deferrals under custom headings ([#1131](https://github.com/MattJColes/lgtmaybe/issues/1131)) ([fd0e861](https://github.com/MattJColes/lgtmaybe/commit/fd0e8615b62e95b3581f8d8eaaabd37ff26c9075))
+* **spec:** retain closing acceptance criteria in long linked issues ([#1132](https://github.com/MattJColes/lgtmaybe/issues/1132)) ([591a12c](https://github.com/MattJColes/lgtmaybe/commit/591a12cfc190cf655f1b56ca6c48ccab9e1d541d))
+
+
+### Documentation
+
+* add Muse Glimmer 1.5 and lgtmaybe 4.12.0 local results to the model guide ([#1125](https://github.com/MattJColes/lgtmaybe/issues/1125)) ([3a31c63](https://github.com/MattJColes/lgtmaybe/commit/3a31c63c9be3c5891dcbb3a3f53ceb10e9f0a57d))
+* recommend DeepSeek v4.1 Flash for small PRs only ([#1128](https://github.com/MattJColes/lgtmaybe/issues/1128)) ([2884471](https://github.com/MattJColes/lgtmaybe/commit/2884471013de4fe43b112aebc52a14376cd34672))
+* simplify the model guide and remove a private computer name ([#1127](https://github.com/MattJColes/lgtmaybe/issues/1127)) ([d66bf54](https://github.com/MattJColes/lgtmaybe/commit/d66bf5434d35407dacb55ffa06f6726d304a0a05))
+
+## [4.12.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.11.0...lgtmaybe-v4.12.0) (2026-12-23)
+
+
+### Features
+
+* **engine:** opt in to a larger retry before reducing thinking ([#1120](https://github.com/MattJColes/lgtmaybe/issues/1120)) ([1c7d017](https://github.com/MattJColes/lgtmaybe/commit/1c7d017de76e9632b8e737c1ec82b6096b72e29e))
+* **provider:** accept max reasoning effort ([#1118](https://github.com/MattJColes/lgtmaybe/issues/1118)) ([c8dbe35](https://github.com/MattJColes/lgtmaybe/commit/c8dbe3557fe792ec6b4145a643e218e96db0aa6f))
+
+
+### Bug Fixes
+
+* **reflect:** find a common method name in its own class ([#1114](https://github.com/MattJColes/lgtmaybe/issues/1114)) ([2c9e748](https://github.com/MattJColes/lgtmaybe/commit/2c9e748bc3a1903652629d9271749105d744a8ad))
+
+## [4.11.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.10.0...lgtmaybe-v4.11.0) (2026-12-23)
+
+
+### Features
+
+* **config:** choose the model for High Impact Areas ([#1117](https://github.com/MattJColes/lgtmaybe/issues/1117)) ([05d4844](https://github.com/MattJColes/lgtmaybe/commit/05d4844183a84ac02290a23a7d9d152375322d1c))
+
+
+### Bug Fixes
+
+* **local:** read requested files from the reviewed commit ([#1112](https://github.com/MattJColes/lgtmaybe/issues/1112)) ([bcf80eb](https://github.com/MattJColes/lgtmaybe/commit/bcf80ebb69b98da51da4f439a1a759b71695df2a))
+
+
+### Performance Improvements
+
+* **cli:** scan risk once with shadow checks ([#1110](https://github.com/MattJColes/lgtmaybe/issues/1110)) ([cd02024](https://github.com/MattJColes/lgtmaybe/commit/cd020248744c33024bbfe164895db8ae4da3b234))
+
+## [4.10.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.9.3...lgtmaybe-v4.10.0) (2026-12-22)
+
+
+### Features
+
+* **evals:** list correctness findings the broad filter removed ([#1102](https://github.com/MattJColes/lgtmaybe/issues/1102)) ([5f17e5b](https://github.com/MattJColes/lgtmaybe/commit/5f17e5bd9f7cf1314d9057fb87d70e93e5046603))
+
+
+### Bug Fixes
+
+* **cli:** strip control characters from terminal output ([#1075](https://github.com/MattJColes/lgtmaybe/issues/1075)) ([6370c4d](https://github.com/MattJColes/lgtmaybe/commit/6370c4d71389f8ef217012f2f790220c7cfd2415))
+* **comment:** keep hidden markers out of quoted file names ([#1059](https://github.com/MattJColes/lgtmaybe/issues/1059)) ([0493de2](https://github.com/MattJColes/lgtmaybe/commit/0493de2b9d1b5e0db5be1a11c0327c5d6c44695b))
+* **comment:** read watermarks stamped with a SHA-256 commit ID ([#1095](https://github.com/MattJColes/lgtmaybe/issues/1095)) ([5949785](https://github.com/MattJColes/lgtmaybe/commit/59497854706ce055cf855afabedbf0009f662309))
+* **compress:** count tokens in bounded pieces ([#1077](https://github.com/MattJColes/lgtmaybe/issues/1077)) ([7337e3e](https://github.com/MattJColes/lgtmaybe/commit/7337e3e7e0e2efdf0bffc09694932b941acd5356))
+* **config:** do not send local API keys to a repository api_base ([#1063](https://github.com/MattJColes/lgtmaybe/issues/1063)) ([3150a9d](https://github.com/MattJColes/lgtmaybe/commit/3150a9db007be5199fba32b35e36b584ab3a75e6))
+* **diff:** read git-quoted file names from the patch header only ([#1083](https://github.com/MattJColes/lgtmaybe/issues/1083)) ([961b55e](https://github.com/MattJColes/lgtmaybe/commit/961b55e401122a29ad2e0141827067b801a96964))
+* **docker:** seed a real OSV database and report failed scans ([#1093](https://github.com/MattJColes/lgtmaybe/issues/1093)) ([43e15ea](https://github.com/MattJColes/lgtmaybe/commit/43e15ea496c589db6a74b34c36d6ea99aaf0070b))
+* **engine:** name source files the diff shows only as binary ([#1069](https://github.com/MattJColes/lgtmaybe/issues/1069)) ([c69816a](https://github.com/MattJColes/lgtmaybe/commit/c69816adc67f345a362d79339a364efbfad7523d))
+* **engine:** pad each request when the whole pull request has no room ([#1104](https://github.com/MattJColes/lgtmaybe/issues/1104)) ([77ac0f8](https://github.com/MattJColes/lgtmaybe/commit/77ac0f8ae83523cb9d9fdbf3a107648ba3c45301))
+* **engine:** send a requested definition the hunks leave out ([#1100](https://github.com/MattJColes/lgtmaybe/issues/1100)) ([8d8d85a](https://github.com/MattJColes/lgtmaybe/commit/8d8d85a0299b6e4489d3cd1a59c7550466392b24))
+* **forge:** bind the reviewed diff to the head it stamps ([#1071](https://github.com/MattJColes/lgtmaybe/issues/1071)) ([568ca66](https://github.com/MattJColes/lgtmaybe/commit/568ca66e761ac5c61b750aee4ed5b9ea828116d0))
+* **forge:** refuse dot segments in fetched file paths ([#1085](https://github.com/MattJColes/lgtmaybe/issues/1085)) ([646e130](https://github.com/MattJColes/lgtmaybe/commit/646e130ecb66843f8606076d4a41cd07d6062899))
+* **gitea:** pin review diffs to the captured commits ([#1108](https://github.com/MattJColes/lgtmaybe/issues/1108)) ([10cffee](https://github.com/MattJColes/lgtmaybe/commit/10cffee5570fc99da7bf20f16660f565b45d91bb))
+* **github:** bind review diffs to the captured base and head ([#1106](https://github.com/MattJColes/lgtmaybe/issues/1106)) ([9ee51c0](https://github.com/MattJColes/lgtmaybe/commit/9ee51c0d542fd898a15a4382bd072b20d5604a62))
+* **gitlab:** review a verified merge request diff version ([#1107](https://github.com/MattJColes/lgtmaybe/issues/1107)) ([213893d](https://github.com/MattJColes/lgtmaybe/commit/213893d4ba933f43e3cd0b8889ff6b4c9d7b8b40))
+* **local:** keep a lone carriage return out of the diff structure ([#1087](https://github.com/MattJColes/lgtmaybe/issues/1087)) ([aaa411b](https://github.com/MattJColes/lgtmaybe/commit/aaa411b9a6aa82cd45e51f0ec512b0e4c8330736))
+* **local:** keep ignored files out of review prompts ([#1089](https://github.com/MattJColes/lgtmaybe/issues/1089)) ([27ae3ed](https://github.com/MattJColes/lgtmaybe/commit/27ae3ed3eb40d8d715a73dcab17bca67b5a7ad81))
+* **redact:** match only real PEM header values ([#1065](https://github.com/MattJColes/lgtmaybe/issues/1065)) ([cd6010c](https://github.com/MattJColes/lgtmaybe/commit/cd6010cdf4a86227cdaa71c56232045097bd0933))
+* **redact:** match unquoted passwords in linear time ([#1067](https://github.com/MattJColes/lgtmaybe/issues/1067)) ([7254d38](https://github.com/MattJColes/lgtmaybe/commit/7254d3802607a6f542226c30e646bace7684bdf0))
+* **redact:** never redact the next file header ([#1091](https://github.com/MattJColes/lgtmaybe/issues/1091)) ([c347251](https://github.com/MattJColes/lgtmaybe/commit/c34725179d701ea95d49b82ccee3be25bfa20b3b))
+* **reflect:** find a function the pull request adds in a sibling module ([#1098](https://github.com/MattJColes/lgtmaybe/issues/1098)) ([c0f64c8](https://github.com/MattJColes/lgtmaybe/commit/c0f64c87c0402b5a63f4156c0b41f365a2afa7e9))
+* **review:** fail the fail_on check when the review is incomplete ([#1073](https://github.com/MattJColes/lgtmaybe/issues/1073)) ([1599800](https://github.com/MattJColes/lgtmaybe/commit/159980063dd1219000010684e76a1dc6d1f12b89))
+* **review:** judge fail_on against the whole pull request ([#1081](https://github.com/MattJColes/lgtmaybe/issues/1081)) ([72c1c7b](https://github.com/MattJColes/lgtmaybe/commit/72c1c7b34110add9ecad3f8f8d5a5e066ecce229))
+* **static-analysis:** run analysers with an empty home directory ([#1061](https://github.com/MattJColes/lgtmaybe/issues/1061)) ([6b17984](https://github.com/MattJColes/lgtmaybe/commit/6b179843c384e070102d6232d60474b4d2f2d042))
+
+
+### Dependencies
+
+* bump cryptography from 48.0.0 to 50.0.0 ([#1053](https://github.com/MattJColes/lgtmaybe/issues/1053)) ([6f213e1](https://github.com/MattJColes/lgtmaybe/commit/6f213e12842b42d1f0a4e4d4a1aa4d16004711a5))
+
+
+### Documentation
+
+* recommend high reasoning effort for local large-diff reviews ([d79a3d1](https://github.com/MattJColes/lgtmaybe/commit/d79a3d1a8bfbac1f1c5d6acb0c7bb3db0fc935b4))
+* recommend high reasoning effort for local large-diff reviews ([d1cb8ef](https://github.com/MattJColes/lgtmaybe/commit/d1cb8ef85e1c3f00e74fb0558428f971ffc771d7))
+* shorten local effort guidance and refresh llms-full ([#1105](https://github.com/MattJColes/lgtmaybe/issues/1105)) ([fb4bdbf](https://github.com/MattJColes/lgtmaybe/commit/fb4bdbf5643da60625f83595376b6c2848f9b97e))
+
+## [4.9.3](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.9.2...lgtmaybe-v4.9.3) (2026-12-22)
+
+
+### Dependencies
+
+* bump pyasn1 from 0.6.3 to 0.6.5 ([#1050](https://github.com/MattJColes/lgtmaybe/issues/1050)) ([7d3f008](https://github.com/MattJColes/lgtmaybe/commit/7d3f0089be7d0cbdcfd56a4f6c847cf04171dbf3))
+
+## [4.9.2](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.9.1...lgtmaybe-v4.9.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **reflect:** keep flagged lines and whole test files on a recheck ([#1049](https://github.com/MattJColes/lgtmaybe/issues/1049)) ([d2aae63](https://github.com/MattJColes/lgtmaybe/commit/d2aae6359389368128929632f4924abdec749ada)), refs [#1042](https://github.com/MattJColes/lgtmaybe/issues/1042)
+* **reflect:** show the fetched code on a deferral recheck ([#1046](https://github.com/MattJColes/lgtmaybe/issues/1046)) ([8148509](https://github.com/MattJColes/lgtmaybe/commit/8148509ebba7424a7727122656f416accfce499d))
+
+
+### Documentation
+
+* refresh Marketplace screenshots and review examples ([#1047](https://github.com/MattJColes/lgtmaybe/issues/1047)) ([afe0d41](https://github.com/MattJColes/lgtmaybe/commit/afe0d41ebdcfc63e7570d07e1f598d2148ae0b70))
+
+## [4.9.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.9.0...lgtmaybe-v4.9.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **engine:** cap new members across containers in diff order ([#1040](https://github.com/MattJColes/lgtmaybe/issues/1040)) ([78503de](https://github.com/MattJColes/lgtmaybe/commit/78503de9d740a73b3ffe3fc8b5c7c5957833f8a6))
+* **reflect:** read quoted verdict flags and isolate malformed rows ([#1041](https://github.com/MattJColes/lgtmaybe/issues/1041)) ([e6efbae](https://github.com/MattJColes/lgtmaybe/commit/e6efbae898d529dd76234adc8f2ca98782d4975d))
+
+## [4.9.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.8.1...lgtmaybe-v4.9.0) (2026-12-21)
+
+
+### Features
+
+* flag tests the diff weakens, skips or deletes ([#1037](https://github.com/MattJColes/lgtmaybe/issues/1037)) ([f82d267](https://github.com/MattJColes/lgtmaybe/commit/f82d26750d6efa25a8633dfeda958f470fdbb02a)), refs [#1035](https://github.com/MattJColes/lgtmaybe/issues/1035)
+* oasdiff and buf contract diff analysers for the api-design lens ([#1038](https://github.com/MattJColes/lgtmaybe/issues/1038)) ([8447cce](https://github.com/MattJColes/lgtmaybe/commit/8447cce8886eac6547e96d114bb282676dfd3fe2))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 11 updates ([#1031](https://github.com/MattJColes/lgtmaybe/issues/1031)) ([abaadeb](https://github.com/MattJColes/lgtmaybe/commit/abaadeb20fc5c9b7402ec7dc70da34d6fc4d6335))
+
+
+### Documentation
+
+* add lgtmaybe 4.8.1 benchmark results to the model guide ([#1034](https://github.com/MattJColes/lgtmaybe/issues/1034)) ([521b46f](https://github.com/MattJColes/lgtmaybe/commit/521b46f4498b18bc68cef68e22bd5a52ed94e652))
+* recommend Haiku 5.5 as the cost-efficient review model ([#1033](https://github.com/MattJColes/lgtmaybe/issues/1033)) ([0a6e21a](https://github.com/MattJColes/lgtmaybe/commit/0a6e21aea202997f1a208ed309dd100dd728bd14))
+
+## [4.8.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.8.0...lgtmaybe-v4.8.1) (2026-12-20)
+
+
+### Documentation
+
+* recommend Sonnet for everyday reviews and Gemini for maximum recall ([#1028](https://github.com/MattJColes/lgtmaybe/issues/1028)) ([f822d51](https://github.com/MattJColes/lgtmaybe/commit/f822d51bb5b8420487121ec3c887b729b0ab8c37))
+
+## [4.8.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.7.1...lgtmaybe-v4.8.0) (2026-12-20)
+
+
+### Features
+
+* **homebrew:** include the MCP server and verify initialization ([#1026](https://github.com/MattJColes/lgtmaybe/issues/1026)) ([458a944](https://github.com/MattJColes/lgtmaybe/commit/458a944796d4be361a36e97f474e403d72a5072a))
+
+## [4.7.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.7.0...lgtmaybe-v4.7.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **review:** validate Python and Go edits and keep test suggestions in test files ([#1024](https://github.com/MattJColes/lgtmaybe/issues/1024)) ([06d5994](https://github.com/MattJColes/lgtmaybe/commit/06d59947b35fa3aa9fa9e0048cc4a2c4dc383f3b))
+
+## [4.7.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.6.0...lgtmaybe-v4.7.0) (2026-12-20)
+
+
+### Features
+
+* **review:** confirm duplicate findings across ordinary review lenses ([#1023](https://github.com/MattJColes/lgtmaybe/issues/1023)) ([34741bc](https://github.com/MattJColes/lgtmaybe/commit/34741bc1beded86c53c1d79bc5824d4bfcdfbe3f))
+* **review:** preserve shadow excerpts when retrying omitted callers ([#1020](https://github.com/MattJColes/lgtmaybe/issues/1020)) ([6150c20](https://github.com/MattJColes/lgtmaybe/commit/6150c2036b92b49b7ad613a121eb6ee7adffb82b))
+* **review:** rank shadow files by changed function specificity ([#1017](https://github.com/MattJColes/lgtmaybe/issues/1017)) ([2c4cae6](https://github.com/MattJColes/lgtmaybe/commit/2c4cae699a45b2f084b037f2b23859718dd3ecb3))
+* **review:** trace focused implementation proposals and verification outcomes ([#1021](https://github.com/MattJColes/lgtmaybe/issues/1021)) ([3d8e784](https://github.com/MattJColes/lgtmaybe/commit/3d8e784c5b258f8b710087bfb60f1903a89c6c9b))
+* **review:** weight added helper calls by rarity in shadow file ranking ([#1018](https://github.com/MattJColes/lgtmaybe/issues/1018)) ([ce21569](https://github.com/MattJColes/lgtmaybe/commit/ce21569461994db0ab09920b1287536a106aa8b8))
+
+
+### Bug Fixes
+
+* **review:** resolve extensionless module requests and nested method names ([#1022](https://github.com/MattJColes/lgtmaybe/issues/1022)) ([594b67d](https://github.com/MattJColes/lgtmaybe/commit/594b67df536db9f2611f89ed1c758b64fc830bd5))
+
+## [4.6.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.5.0...lgtmaybe-v4.6.0) (2026-12-19)
+
+
+### Features
+
+* **review:** fill spare shadow context with later excerpts ([#1013](https://github.com/MattJColes/lgtmaybe/issues/1013)) ([a387aeb](https://github.com/MattJColes/lgtmaybe/commit/a387aebd33c4fbc15aa5a7712ac9bbdcc100384e))
+* **review:** follow bounded data relationships in shadow excerpts ([#1015](https://github.com/MattJColes/lgtmaybe/issues/1015)) ([f90294b](https://github.com/MattJColes/lgtmaybe/commit/f90294b1cf0e4997af0d7af0aefce752242c4bf3))
+* **review:** reclaim expanded diff lines in shadow context ([#1014](https://github.com/MattJColes/lgtmaybe/issues/1014)) ([82cef67](https://github.com/MattJColes/lgtmaybe/commit/82cef67857d8c7eb5a5fcb74523b77cae68eeab3))
+* **review:** retrieve bounded source excerpts for a local shadow check ([#1010](https://github.com/MattJColes/lgtmaybe/issues/1010)) ([969a602](https://github.com/MattJColes/lgtmaybe/commit/969a602ec77c301f694c015ecf3019d1ef0bf689))
+* **review:** select operation-centered shadow context across edits ([#1012](https://github.com/MattJColes/lgtmaybe/issues/1012)) ([0613ed4](https://github.com/MattJColes/lgtmaybe/commit/0613ed485358fe73679d03ee2c3da75055ed0f7b))
+
+
+### Bug Fixes
+
+* suppress contradicted shell quoting findings and identical suggestions ([#1016](https://github.com/MattJColes/lgtmaybe/issues/1016)) ([906783c](https://github.com/MattJColes/lgtmaybe/commit/906783c1d798f3b0ee61c36e9e7da44f9cd0acba))
+
+## [4.5.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.4.0...lgtmaybe-v4.5.0) (2026-12-19)
+
+
+### Features
+
+* **review:** compare code reports across files in the private trace ([3f028de](https://github.com/MattJColes/lgtmaybe/commit/3f028de45a31869829b6c7716b9a73a0b90f7eb2))
+* **review:** compare code reports across files in the private trace ([45cc37a](https://github.com/MattJColes/lgtmaybe/commit/45cc37a620de0d8246e0ffd69c57517817ba17ab))
+* **review:** identify redundant documentation reports in shadow ([0bc0bba](https://github.com/MattJColes/lgtmaybe/commit/0bc0bbafdc90e3f4f6ee91f587af8028d083cee5))
+* **review:** identify redundant documentation reports in shadow ([057acb7](https://github.com/MattJColes/lgtmaybe/commit/057acb74613f650aa51f62419e4f8926d2a2eee3))
+* **review:** project optional test and documentation suggestions privately ([e5e217a](https://github.com/MattJColes/lgtmaybe/commit/e5e217a122544c861eb2f70f263b7666f5dffb2b))
+* **review:** project optional test and documentation suggestions privately ([ffa8e09](https://github.com/MattJColes/lgtmaybe/commit/ffa8e090fe379301522ed5df7902e7eecc3d99e0))
+
+
+### Bug Fixes
+
+* check local JavaScript imports and documentation against the diff ([#1008](https://github.com/MattJColes/lgtmaybe/issues/1008)) ([6b330a0](https://github.com/MattJColes/lgtmaybe/commit/6b330a0ab9977b02106695b687d49b5f244f1942))
+* **review:** require one invocation to prove repeated shadow scans ([#1003](https://github.com/MattJColes/lgtmaybe/issues/1003)) ([d070f85](https://github.com/MattJColes/lgtmaybe/commit/d070f85e98da00bec4e70ef94b20e7e089d10101))
+* **review:** verify currency scaling and suppress duplicate cross-file findings ([bc8508f](https://github.com/MattJColes/lgtmaybe/commit/bc8508fb5e122d148a6cd4d1bbf1e813111a08df))
+* **review:** verify currency scaling and suppress duplicate cross-file findings ([0155e5d](https://github.com/MattJColes/lgtmaybe/commit/0155e5d2a9ab516af310773fa540518e20f04112))
+
+## [4.4.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.3.0...lgtmaybe-v4.4.0) (2026-12-19)
+
+
+### Features
+
+* **review:** suppress duplicate shadow additions across review checks ([8b54641](https://github.com/MattJColes/lgtmaybe/commit/8b54641cc61e4202e08984158a62a363c06edaf8))
+* **review:** verify cross-file findings on large Python changes ([c667697](https://github.com/MattJColes/lgtmaybe/commit/c6676975748af9c562107dc8c6b4c9adbe9b685e))
+* **review:** verify cross-file findings on large Python changes ([c863f87](https://github.com/MattJColes/lgtmaybe/commit/c863f8730d5e780cd4c07f95e50b121c5d57d1b5))
+* **review:** verify repeated scan evidence and work counts in shadow ([ea3c0dc](https://github.com/MattJColes/lgtmaybe/commit/ea3c0dcac16daf44aff88f96d90d2f391d082d0c))
+* **review:** verify shadow loop scans from confidence eight ([#1000](https://github.com/MattJColes/lgtmaybe/issues/1000)) ([7130be6](https://github.com/MattJColes/lgtmaybe/commit/7130be63bdac160104bf084bf4753b7641a7d1d6))
+* **review:** verify stale writes before dropping broad shadow findings ([a36901a](https://github.com/MattJColes/lgtmaybe/commit/a36901a7610e0534c2bcc47aaed5bb5cbcea490e))
+
+
+### Bug Fixes
+
+* **review:** withhold unsafe JavaScript extrema suggestions on large arrays ([#1002](https://github.com/MattJColes/lgtmaybe/issues/1002)) ([dbf0436](https://github.com/MattJColes/lgtmaybe/commit/dbf04362dfbeef6c9911868cdc688d05aeb3aa9f))
+
+## [4.3.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.2.1...lgtmaybe-v4.3.0) (2026-12-19)
+
+
+### Features
+
+* **cli:** trace benchmark candidates and reflection verdicts in JSONL ([#985](https://github.com/MattJColes/lgtmaybe/issues/985)) ([1ec48b0](https://github.com/MattJColes/lgtmaybe/commit/1ec48b09991bbde2a3991e8a403a2ffff17afd63))
+* **review:** classify test and documentation suggestions in local audit traces ([#989](https://github.com/MattJColes/lgtmaybe/issues/989)) ([a6310ed](https://github.com/MattJColes/lgtmaybe/commit/a6310edbb6e350265e5dabbbf2b62502f7bf1eb7))
+* **review:** shadow-check event order across grouping and selection ([#993](https://github.com/MattJColes/lgtmaybe/issues/993)) ([d13d905](https://github.com/MattJColes/lgtmaybe/commit/d13d9057dab2b6c15f57467cef230ff11e547037))
+* **review:** shadow-check repeated scans behind loop calls ([#994](https://github.com/MattJColes/lgtmaybe/issues/994)) ([d689a64](https://github.com/MattJColes/lgtmaybe/commit/d689a64c140497eadb49257145dd96b76790d372))
+* **review:** shadow-check stale edit versions in local audit traces ([#992](https://github.com/MattJColes/lgtmaybe/issues/992)) ([afe48b3](https://github.com/MattJColes/lgtmaybe/commit/afe48b33beb2f3510e8cf192eb8fda7aa63d5866))
+* **review:** verify conflicting outputs before dropping broad correctness findings ([#986](https://github.com/MattJColes/lgtmaybe/issues/986)) ([1cc3ccc](https://github.com/MattJColes/lgtmaybe/commit/1cc3cccae843974d5edf7b43d244a8c89f3a1f78))
+
+
+### Bug Fixes
+
+* **engine:** discover OpenSpec in changed packages ([#984](https://github.com/MattJColes/lgtmaybe/issues/984)) ([543d450](https://github.com/MattJColes/lgtmaybe/commit/543d450e16f2a557bfcef6522a7e308df9352c4e))
+* **engine:** recover defect anchors from a uniquely matching sibling file ([#987](https://github.com/MattJColes/lgtmaybe/issues/987)) ([652a143](https://github.com/MattJColes/lgtmaybe/commit/652a143520bf826fbe86000c7a188c4d4d187b0e))
+* preserve test coverage findings on large changes ([#982](https://github.com/MattJColes/lgtmaybe/issues/982)) ([60e42a4](https://github.com/MattJColes/lgtmaybe/commit/60e42a4ed04ce77a187e91d02df50dc59bed97bb))
+* **review:** distinguish JavaScript sort ownership and guard inline edits ([#995](https://github.com/MattJColes/lgtmaybe/issues/995)) ([fbf44be](https://github.com/MattJColes/lgtmaybe/commit/fbf44be92271106c1d39f08fe3176b70179f89a4))
+* **review:** keep local simplifications within the public contract ([#983](https://github.com/MattJColes/lgtmaybe/issues/983)) ([09d041f](https://github.com/MattJColes/lgtmaybe/commit/09d041f26f74a525fa6f12bbffd1edca3520baaa))
+* **review:** retain relevant evidence across reflection rechecks ([#990](https://github.com/MattJColes/lgtmaybe/issues/990)) ([59b9b50](https://github.com/MattJColes/lgtmaybe/commit/59b9b506a385784969c2492b7d189ec66139bcca))
+
+
+### Documentation
+
+* configure and verify MCP reviews in ZCode, Oh My Pi and Codex ([6736f48](https://github.com/MattJColes/lgtmaybe/commit/6736f48a4c98b90fa0dc2a55c275bfe4cae8ed05))
+* refresh lgtmaybe artwork and logos alongside feature-complete ([#979](https://github.com/MattJColes/lgtmaybe/issues/979)) ([fde8a85](https://github.com/MattJColes/lgtmaybe/commit/fde8a85d0e1c01280fd35bebed01c166c5522eb9))
+
+## [4.2.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.2.0...lgtmaybe-v4.2.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **mcp:** explain the confidence scale in review results ([#978](https://github.com/MattJColes/lgtmaybe/issues/978)) ([1707193](https://github.com/MattJColes/lgtmaybe/commit/170719339b3fa69859a8ee89f87cc91940f15625))
+
+
+### Documentation
+
+* archive completed proposals and scope OpenSpec use ([#976](https://github.com/MattJColes/lgtmaybe/issues/976)) ([d468d03](https://github.com/MattJColes/lgtmaybe/commit/d468d03d3f386ee3d600cfba2078d6b300d213e5))
+* compare lgtmaybe with four other PR reviewers ([#975](https://github.com/MattJColes/lgtmaybe/issues/975)) ([c495fe1](https://github.com/MattJColes/lgtmaybe/commit/c495fe1873e260e3911c7ca56aae53c8173152fd))
+
+## [4.2.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.1.2...lgtmaybe-v4.2.0) (2026-12-18)
+
+
+### Features
+
+* **engine:** check test assertions against specs and discover related tests by default ([#973](https://github.com/MattJColes/lgtmaybe/issues/973)) ([b2f609d](https://github.com/MattJColes/lgtmaybe/commit/b2f609df072018215e7b0017a6b3d0045d0514d8))
+
+## [4.1.2](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.1.1...lgtmaybe-v4.1.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **engine:** count literal tokenizer markers as ordinary text ([#964](https://github.com/MattJColes/lgtmaybe/issues/964)) ([f927df2](https://github.com/MattJColes/lgtmaybe/commit/f927df2019fe249a04c3f17eac9bdf84e8eb6634))
+* **engine:** restore indented JSON in review examples and reflection ([#972](https://github.com/MattJColes/lgtmaybe/issues/972)) ([624430b](https://github.com/MattJColes/lgtmaybe/commit/624430b3ecf456aa26139fdbf06e0bb19b365342))
+* **gitlab:** preserve active discussions and completed summaries on follow-up ([#966](https://github.com/MattJColes/lgtmaybe/issues/966)) ([5afed06](https://github.com/MattJColes/lgtmaybe/commit/5afed06dab920d919f991616120686df715c40f6))
+* **local:** reuse the verified base commit for git comparisons ([#965](https://github.com/MattJColes/lgtmaybe/issues/965)) ([a0fa417](https://github.com/MattJColes/lgtmaybe/commit/a0fa4172a4f747c4e8ccc74e2f74b79c592457ad))
+* **provider:** skip fallback to the same resolved model ([#969](https://github.com/MattJColes/lgtmaybe/issues/969)) ([8c9b580](https://github.com/MattJColes/lgtmaybe/commit/8c9b580060a2f1fc1638f1f03fbe60e13250290a))
+
+
+### Performance Improvements
+
+* **engine:** compact JSON in review examples and reflection prompts ([#967](https://github.com/MattJColes/lgtmaybe/issues/967)) ([09de65e](https://github.com/MattJColes/lgtmaybe/commit/09de65e1fdd032e37824fa3f44e03e962c1a67a5))
+* **engine:** reuse token counts while batching large diffs ([#968](https://github.com/MattJColes/lgtmaybe/issues/968)) ([8449f4d](https://github.com/MattJColes/lgtmaybe/commit/8449f4db68a623a0e2e5b0c89f95817877b01e24))
+* **overview:** classify changed paths once for high impact areas ([#963](https://github.com/MattJColes/lgtmaybe/issues/963)) ([89ff108](https://github.com/MattJColes/lgtmaybe/commit/89ff108f78fe4cf41e096b9d9e9f4dee1070ea1a))
+
+
+### Documentation
+
+* add Swift Flash-Next results to the local model guide ([b837971](https://github.com/MattJColes/lgtmaybe/commit/b837971764a092842e106f11757cdcba170aa917))
+* add Swift Flash-Next results to the local model guide ([522ee57](https://github.com/MattJColes/lgtmaybe/commit/522ee57c847948537257759c459e1d084c413f00))
+* base the model guide on lgtmaybe 4.x results and costs ([#960](https://github.com/MattJColes/lgtmaybe/issues/960)) ([a84a91c](https://github.com/MattJColes/lgtmaybe/commit/a84a91c32712b58aad6300ba1be30275d9b9ddcf))
+
+## [4.1.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.1.0...lgtmaybe-v4.1.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **engine:** show reflection the spec when it judges spec findings ([#959](https://github.com/MattJColes/lgtmaybe/issues/959)) ([ce775ee](https://github.com/MattJColes/lgtmaybe/commit/ce775ee0f32ce40e7977df1a3dc4ebc6ac5a2a3c))
+
+
+### Documentation
+
+* **agents:** define local versus cloud models ([#957](https://github.com/MattJColes/lgtmaybe/issues/957)) ([cc34a30](https://github.com/MattJColes/lgtmaybe/commit/cc34a3089c4f753e0be24af3c612c734486616ee))
+
+## [4.1.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.0.1...lgtmaybe-v4.1.0) (2026-12-15)
+
+
+### Features
+
+* **engine:** drop broad findings and default min_confidence to 5 ([#955](https://github.com/MattJColes/lgtmaybe/issues/955)) ([5910d85](https://github.com/MattJColes/lgtmaybe/commit/5910d85c51e81bade97d342fc8d9cd353692b96f))
+
+## [4.0.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v4.0.0...lgtmaybe-v4.0.1) (2026-12-15)
+
+
+### Performance Improvements
+
+* **gitea:** skip head reads for deleted files ([#953](https://github.com/MattJColes/lgtmaybe/issues/953)) ([f27741f](https://github.com/MattJColes/lgtmaybe/commit/f27741f0a7319cf4e5bbd99c02e6d74bff6a7690))
+
+## [4.0.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.2.0...lgtmaybe-v4.0.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **engine:** `fast` now makes five calls per batch instead of four, and `architecture` in `categories` selects the lens again instead of being ignored with a warning. A custom lens with id `architecture` now fails validation as a collision with the built-in category.
+
+### Features
+
+* **engine:** add the feature-completeness lens ([#947](https://github.com/MattJColes/lgtmaybe/issues/947)) ([3a6d1ca](https://github.com/MattJColes/lgtmaybe/commit/3a6d1ca959b517ee052faf7b6bae324a50d41809))
+* **engine:** restore a narrower architecture lens in the fast preset ([#941](https://github.com/MattJColes/lgtmaybe/issues/941)) ([af77568](https://github.com/MattJColes/lgtmaybe/commit/af77568de5c94f142c2e4f9c4505477191cefb1f))
+
+
+### Performance Improvements
+
+* **forge:** reuse head text for reviewable manifests ([#943](https://github.com/MattJColes/lgtmaybe/issues/943)) ([98e259f](https://github.com/MattJColes/lgtmaybe/commit/98e259f1ede8c98e4df10b223cbaff075bf0d5d9))
+* **gitlab:** skip head reads for deleted files ([#944](https://github.com/MattJColes/lgtmaybe/issues/944)) ([b94f921](https://github.com/MattJColes/lgtmaybe/commit/b94f921a0bb2833181d6706eafe186d0a52b61f9))
+
+
+### Documentation
+
+* drop leftover mentions of the removed architecture lens ([#939](https://github.com/MattJColes/lgtmaybe/issues/939)) ([0c4a7dd](https://github.com/MattJColes/lgtmaybe/commit/0c4a7dd9ebfbccf9ee75d300397251cf1b1f8cc7))
+* link feature-complete from the docs site footer ([#950](https://github.com/MattJColes/lgtmaybe/issues/950)) ([d42ef8a](https://github.com/MattJColes/lgtmaybe/commit/d42ef8a19d7a67ad719dd7267d0534eb4dc94d63))
+* list feature-complete in the README distribution section ([#951](https://github.com/MattJColes/lgtmaybe/issues/951)) ([f2f20c7](https://github.com/MattJColes/lgtmaybe/commit/f2f20c751a78e26dbadd8708181dd5fbf296228f))
+* **openspec:** archive the architecture lens changes ([#942](https://github.com/MattJColes/lgtmaybe/issues/942)) ([7468a13](https://github.com/MattJColes/lgtmaybe/commit/7468a13b7cc0f34dd4ad0f02257974752a637bc1))
+* **openspec:** archive the feature-completeness lens change ([#948](https://github.com/MattJColes/lgtmaybe/issues/948)) ([876e72a](https://github.com/MattJColes/lgtmaybe/commit/876e72ad048ae25ad1950e5547db7edb3c2962f7))
+* **openspec:** propose a conservative feature-completeness lens ([#937](https://github.com/MattJColes/lgtmaybe/issues/937)) ([40de9c4](https://github.com/MattJColes/lgtmaybe/commit/40de9c49436a413691a16c44dab4a97fc41739ee))
+* **openspec:** propose restoring a lighter architecture lens ([#938](https://github.com/MattJColes/lgtmaybe/issues/938)) ([7ea37e9](https://github.com/MattJColes/lgtmaybe/commit/7ea37e94399bc1e373ac0ed098e8d1455bc831a0))
+* reference feature-complete as a sister project ([#949](https://github.com/MattJColes/lgtmaybe/issues/949)) ([40f353e](https://github.com/MattJColes/lgtmaybe/commit/40f353ea4434fe80af9dda0160386ad0a90b753a))
+
+## [3.2.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.9...lgtmaybe-v3.2.0) (2026-12-14)
+
+
+### Features
+
+* **engine:** declared co-change rules ([#917](https://github.com/MattJColes/lgtmaybe/issues/917)) ([d6f8870](https://github.com/MattJColes/lgtmaybe/commit/d6f88702afea89a83643b0413110c839d2d17c44))
+* **engine:** discover related tests for the tests lens ([#919](https://github.com/MattJColes/lgtmaybe/issues/919)) ([3bc61a6](https://github.com/MattJColes/lgtmaybe/commit/3bc61a6d24e0e0334658eb9cb300b834bf447daa))
+* **engine:** retrieval re-run reports only what the fetched code changes ([#921](https://github.com/MattJColes/lgtmaybe/issues/921)) ([4a75366](https://github.com/MattJColes/lgtmaybe/commit/4a75366311a183f2f174c29bf68c905a72a1017e))
+* **engine:** send a symbol's definition, not its whole file ([#920](https://github.com/MattJColes/lgtmaybe/issues/920)) ([8e2ac89](https://github.com/MattJColes/lgtmaybe/commit/8e2ac89594c4f09b0594e39162bfc72c15588eb2))
+* **engine:** send outlines for whole-file fetches in reflection ([#935](https://github.com/MattJColes/lgtmaybe/issues/935)) ([1905eac](https://github.com/MattJColes/lgtmaybe/commit/1905eac95b65979b549ec4c36ac984a49d6a9246))
+* **prompt:** flag happy-path-only, smoke-only and bypass tests ([#916](https://github.com/MattJColes/lgtmaybe/issues/916)) ([15f528d](https://github.com/MattJColes/lgtmaybe/commit/15f528d660eaa7c778cd2064a578036a0ea66473))
+* **providers:** use litellm's per-model prompt-cache minimum ([#929](https://github.com/MattJColes/lgtmaybe/issues/929)) ([0760b68](https://github.com/MattJColes/lgtmaybe/commit/0760b68527ea478b47b3ed6fe8ed7fc4aa7f67d7))
+* **reflect:** ground the auditor on the code around each finding ([#923](https://github.com/MattJColes/lgtmaybe/issues/923)) ([08cdf1d](https://github.com/MattJColes/lgtmaybe/commit/08cdf1d04889bd9206a2eef1b080bd62fcb97c15))
+
+
+### Bug Fixes
+
+* **deps:** raise the litellm floor to 1.113.0 for Gemini 4 caching ([#927](https://github.com/MattJColes/lgtmaybe/issues/927)) ([fc53af5](https://github.com/MattJColes/lgtmaybe/commit/fc53af53d1fd42a9fc619c56c08e2946babc87b3))
+* **engine:** keep partial-file coverage and decorator ownership in symbol slices ([#932](https://github.com/MattJColes/lgtmaybe/issues/932)) ([e5463ef](https://github.com/MattJColes/lgtmaybe/commit/e5463efff584f63095688ef9aa3ecb13aec58082))
+* **providers:** keep schema enforcement when a route downgrades json_schema ([#928](https://github.com/MattJColes/lgtmaybe/issues/928)) ([8fc3cd5](https://github.com/MattJColes/lgtmaybe/commit/8fc3cd5232add7022031d1bca625b0b4d2eb1e8c))
+* **reflect:** keep requested definitions when an excerpt shrinks ([#933](https://github.com/MattJColes/lgtmaybe/issues/933)) ([8f4ee09](https://github.com/MattJColes/lgtmaybe/commit/8f4ee090cd32de8002056372e1929daa096f1321))
+* **reflect:** keep the finding line and answer deferrals the budget cannot meet ([#930](https://github.com/MattJColes/lgtmaybe/issues/930)) ([ebcfd49](https://github.com/MattJColes/lgtmaybe/commit/ebcfd4992379f8d3c327bc2a82bd1a601dc6e62c))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 4 updates ([#915](https://github.com/MattJColes/lgtmaybe/issues/915)) ([ab0c0e2](https://github.com/MattJColes/lgtmaybe/commit/ab0c0e296819f42353a4f4939fe7b8f02f800c4c))
+
+
+### Documentation
+
+* explain allowing pull_request_target in public repos ([#925](https://github.com/MattJColes/lgtmaybe/issues/925)) ([925888f](https://github.com/MattJColes/lgtmaybe/commit/925888f6dfffd5017b2fad642561d48f6e978d71))
+* record mid-review retrieval A/B results, keep it off by default ([#936](https://github.com/MattJColes/lgtmaybe/issues/936)) ([d41dda8](https://github.com/MattJColes/lgtmaybe/commit/d41dda86b28e40b305cae3d8f1dd794de9c1fdf0))
+
+## [3.1.9](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.8...lgtmaybe-v3.1.9) (2026-12-13)
+
+
+### Documentation
+
+* add Qwen3.8, Inkling Small and Gemma 4 benchmark results ([#912](https://github.com/MattJColes/lgtmaybe/issues/912)) ([c83c7d6](https://github.com/MattJColes/lgtmaybe/commit/c83c7d68291083dec57f6bf46cb470f235da1a97))
+* show one benchmark score per model instead of ranges ([#914](https://github.com/MattJColes/lgtmaybe/issues/914)) ([4820ff6](https://github.com/MattJColes/lgtmaybe/commit/4820ff6a55ab70fdeddd911f788145349b626674))
+
+## [3.1.8](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.7...lgtmaybe-v3.1.8) (2026-12-12)
+
+
+### Documentation
+
+* add older Claude, GLM 5.4 and GPT-6.3 Astra results; recommend Swift with NVFP4 KV ([#910](https://github.com/MattJColes/lgtmaybe/issues/910)) ([12f975c](https://github.com/MattJColes/lgtmaybe/commit/12f975cf18b1a39be840c846ca86b378c3cee744))
+
+## [3.1.7](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.6...lgtmaybe-v3.1.7) (2026-12-12)
+
+
+### Documentation
+
+* simplify local model guidance and drop the 48 GB GPU requirement ([#908](https://github.com/MattJColes/lgtmaybe/issues/908)) ([9d560be](https://github.com/MattJColes/lgtmaybe/commit/9d560bee59178769b57aea2e0dd9d28985b26594))
+
+## [3.1.6](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.5...lgtmaybe-v3.1.6) (2026-12-12)
+
+
+### Documentation
+
+* add Swift-Qwen4-35B-A3B on Basalt to the model guide ([#906](https://github.com/MattJColes/lgtmaybe/issues/906)) ([84918ae](https://github.com/MattJColes/lgtmaybe/commit/84918aea313a71e82aa07538728f2b8dccabaf02))
+
+## [3.1.5](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.4...lgtmaybe-v3.1.5) (2026-12-07)
+
+
+### Bug Fixes
+
+* update model guidance and the OpenRouter suggestion to lgtmaybe 3.x results ([#904](https://github.com/MattJColes/lgtmaybe/issues/904)) ([73faff6](https://github.com/MattJColes/lgtmaybe/commit/73faff6c7bd6f56ad3cfca5f243515c0c1080ee7))
+
+## [3.1.4](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.3...lgtmaybe-v3.1.4) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** bump filelock to 4.3.3 for pip-audit ([#900](https://github.com/MattJColes/lgtmaybe/issues/900)) ([b1554d6](https://github.com/MattJColes/lgtmaybe/commit/b1554d65676e08ca67f0c91dddad7447be6e810a))
+* **engine:** split a step-down whose answer outgrows the ceiling ([#903](https://github.com/MattJColes/lgtmaybe/issues/903)) ([93fd613](https://github.com/MattJColes/lgtmaybe/commit/93fd61378e7ebc5cb8758370d969052a0d5332b8))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 5 updates ([#899](https://github.com/MattJColes/lgtmaybe/issues/899)) ([c672e8f](https://github.com/MattJColes/lgtmaybe/commit/c672e8fd9a754c28dbd633fc5f39b82cfc9c48cf))
+
+## [3.1.3](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.2...lgtmaybe-v3.1.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **providers:** retry without temperature on Bedrock's refusal wording ([#897](https://github.com/MattJColes/lgtmaybe/issues/897)) ([807ead2](https://github.com/MattJColes/lgtmaybe/commit/807ead20333f5521a36d620c98089a754cfac045))
+
+## [3.1.2](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.1...lgtmaybe-v3.1.2) (2026-11-30)
+
+
+### Dependencies
+
+* bump the python-dependencies group with 12 updates ([#896](https://github.com/MattJColes/lgtmaybe/issues/896)) ([b88125d](https://github.com/MattJColes/lgtmaybe/commit/b88125d8dd23dad83b9b637211ed083fd1ca5b3c))
+* bump the python-dependencies group with 7 updates ([#894](https://github.com/MattJColes/lgtmaybe/issues/894)) ([6d3266a](https://github.com/MattJColes/lgtmaybe/commit/6d3266a1942b8d5291c30b6ff9093806bf454a68))
+
+## [3.1.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.1.0...lgtmaybe-v3.1.1) (2026-11-16)
+
+
+### Dependencies
+
+* bump the python-dependencies group across 1 directory with 2 updates ([#892](https://github.com/MattJColes/lgtmaybe/issues/892)) ([6e7fe84](https://github.com/MattJColes/lgtmaybe/commit/6e7fe849f068e97b005986b0635cc505c7b92921))
+
+## [3.1.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.0.1...lgtmaybe-v3.1.0) (2026-11-16)
+
+
+### Features
+
+* **cli:** include each finding's fingerprint in JSON and MCP output ([#884](https://github.com/MattJColes/lgtmaybe/issues/884)) ([7e11af9](https://github.com/MattJColes/lgtmaybe/commit/7e11af9c736237165fde65f0add1e08ef4265c9c))
+* **cli:** print plain log lines in a terminal, keep JSON for CI ([#889](https://github.com/MattJColes/lgtmaybe/issues/889)) ([8c4e570](https://github.com/MattJColes/lgtmaybe/commit/8c4e570e165bb3caf845a790058ec36d606ce365))
+
+
+### Bug Fixes
+
+* **config:** reject out-of-range values in config set with a one-line error ([#882](https://github.com/MattJColes/lgtmaybe/issues/882)) ([0eef253](https://github.com/MattJColes/lgtmaybe/commit/0eef25330f5c9ffce1e5f8367adb3b2fa2a1e6d1))
+* **config:** say where list and mapping keys go when config set cannot take them ([#888](https://github.com/MattJColes/lgtmaybe/issues/888)) ([73a19ef](https://github.com/MattJColes/lgtmaybe/commit/73a19ef29563211ec47113ddf7edbbb3646fa97a))
+* **local:** name the ref and the fix when --base does not resolve ([#883](https://github.com/MattJColes/lgtmaybe/issues/883)) ([a9fdc72](https://github.com/MattJColes/lgtmaybe/commit/a9fdc7241602381e0aa27da353b60c3ab1d7de22))
+* **providers:** follow litellm 1.109's moved effort resolver and token path ([#891](https://github.com/MattJColes/lgtmaybe/issues/891)) ([e7edf41](https://github.com/MattJColes/lgtmaybe/commit/e7edf4159e1cd4af8d3bb4c7e9e5278a77538824))
+
+
+### Performance Improvements
+
+* **engine:** stop per-line token counts evicting whole-patch counts ([#886](https://github.com/MattJColes/lgtmaybe/issues/886)) ([b174667](https://github.com/MattJColes/lgtmaybe/commit/b174667f37776019d4d366f203530a127de832c9))
+* **github:** fetch commit subjects and manifests alongside the file contents ([#885](https://github.com/MattJColes/lgtmaybe/issues/885)) ([e4e43f3](https://github.com/MattJColes/lgtmaybe/commit/e4e43f3913c4d0ea6a620e10408d0d377021689f))
+
+## [3.0.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v3.0.0...lgtmaybe-v3.0.1) (2026-11-08)
+
+
+### Dependencies
+
+* bump the python-dependencies group with 8 updates ([#880](https://github.com/MattJColes/lgtmaybe/issues/880)) ([fb95583](https://github.com/MattJColes/lgtmaybe/commit/fb95583a77cff6c3561c1c8d994af6770038a1b9))
+
+## [3.0.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.15.5...lgtmaybe-v3.0.0) (2026-11-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* **engine:** the `architecture` lens is gone. A gate that requires it in the hidden lenses marker must drop it.
+
+### Features
+
+* **engine:** remove the architecture lens and make silence the expected review outcome ([#877](https://github.com/MattJColes/lgtmaybe/issues/877)) ([2d63a77](https://github.com/MattJColes/lgtmaybe/commit/2d63a775991789412c2ed871ad5b9b0ee9ad79e5))
+
+## [2.15.5](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.15.4...lgtmaybe-v2.15.5) (2026-11-02)
+
+
+### Bug Fixes
+
+* **docker:** bake tiktoken cl100k_base vocab into the image for air-gapped runs ([#876](https://github.com/MattJColes/lgtmaybe/issues/876)) ([03a8f4d](https://github.com/MattJColes/lgtmaybe/commit/03a8f4dd077c7f99ad32085f197a5a8e520d4a6b))
+* **gitea:** read INPUT_MAX_FILES and fail loudly on config-file-only inputs ([#875](https://github.com/MattJColes/lgtmaybe/issues/875)) ([34eb852](https://github.com/MattJColes/lgtmaybe/commit/34eb8523f7d9c5dcaf640fe0a9c73fb011023589))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 10 updates ([#873](https://github.com/MattJColes/lgtmaybe/issues/873)) ([9ded3b0](https://github.com/MattJColes/lgtmaybe/commit/9ded3b0b2b0d1f5b8fadc9c93236d8dd1582c1b7))
+
+## [2.15.4](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.15.3...lgtmaybe-v2.15.4) (2026-10-28)
+
+
+### Bug Fixes
+
+* **windows:** rebuild PyInstaller launcher and gate releases on Defender ([#867](https://github.com/MattJColes/lgtmaybe/issues/867)) ([1c2262c](https://github.com/MattJColes/lgtmaybe/commit/1c2262c55de7b8de55743fe917afefaf34e8497a))
+
+
+### Documentation
+
+* refresh README artwork and brand assets ([#864](https://github.com/MattJColes/lgtmaybe/issues/864)) ([c39fd74](https://github.com/MattJColes/lgtmaybe/commit/c39fd74cf13055d5a9309b57f6b831a99c193f94))
+* remove homepage banner permalink and extra spacing ([#869](https://github.com/MattJColes/lgtmaybe/issues/869)) ([f32f4d0](https://github.com/MattJColes/lgtmaybe/commit/f32f4d0260663150db689258a324a3bb2c329a36))
+* use README banner on documentation homepage ([#866](https://github.com/MattJColes/lgtmaybe/issues/866)) ([5c9def2](https://github.com/MattJColes/lgtmaybe/commit/5c9def271f2a8ab203246e20132e4877f0afeedf))
+
+## [2.15.3](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.15.2...lgtmaybe-v2.15.3) (2026-10-26)
+
+
+### Dependencies
+
+* bump the python-dependencies group (litellm held), certifi and filelock ([#863](https://github.com/MattJColes/lgtmaybe/issues/863)) ([79821b8](https://github.com/MattJColes/lgtmaybe/commit/79821b8042978f4379a493d80cb5b3217fd68336))
+* bump the python-dependencies group with 6 updates ([#860](https://github.com/MattJColes/lgtmaybe/issues/860)) ([5eba362](https://github.com/MattJColes/lgtmaybe/commit/5eba362bb6f36055474848bfe087fa9b2a1a6b52))
+
+## [2.15.2](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.15.1...lgtmaybe-v2.15.2) (2026-10-17)
+
+
+### Bug Fixes
+
+* **ci:** wait out PyPI index lag and winget token quota on release ([#857](https://github.com/MattJColes/lgtmaybe/issues/857)) ([140d197](https://github.com/MattJColes/lgtmaybe/commit/140d1976dc792dd3e80de0454a380dcde05bb17f))
+
+## [2.15.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.15.0...lgtmaybe-v2.15.1) (2026-10-17)
+
+
+### Bug Fixes
+
+* **ci:** pin the tap checkout branch so it skips the REST API ([#855](https://github.com/MattJColes/lgtmaybe/issues/855)) ([8ff6b12](https://github.com/MattJColes/lgtmaybe/commit/8ff6b12a00e206cf9d74f55a5731a969ff9a4fe2))
+
+## [2.15.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.14.0...lgtmaybe-v2.15.0) (2026-10-17)
+
+
+### Features
+
+* **gitea:** resolve fixed findings' comments on Gitea 1.26+ ([#826](https://github.com/MattJColes/lgtmaybe/issues/826)) ([b1c55a0](https://github.com/MattJColes/lgtmaybe/commit/b1c55a0fa0880e01998e71fe8ec2f4b3efba89bc))
+* **provider:** review with a ChatGPT subscription ([#827](https://github.com/MattJColes/lgtmaybe/issues/827)) ([15e830c](https://github.com/MattJColes/lgtmaybe/commit/15e830c347075b04efebe28764a5f9dd54cb766e))
+
+
+### Bug Fixes
+
+* **forgejo:** read FORGEJO_ event names and stop own comments cancelling commands ([#841](https://github.com/MattJColes/lgtmaybe/issues/841)) ([7fea9b5](https://github.com/MattJColes/lgtmaybe/commit/7fea9b51d5200897afc8d123402031ed06cf431a))
+* **gitea:** key resolved-comment dedupe on the comment's own author ([#828](https://github.com/MattJColes/lgtmaybe/issues/828)) ([2bb074b](https://github.com/MattJColes/lgtmaybe/commit/2bb074b2505fc74d46bcddac43ec141a99bebd5d))
+* land the rest of the merged stack and the second review pass ([#820](https://github.com/MattJColes/lgtmaybe/issues/820)) ([5967587](https://github.com/MattJColes/lgtmaybe/commit/5967587674ebd3ecceab34afeb0c691b479a2551))
+
+
+### Documentation
+
+* fold stacked pull requests into the GitHub Action guide ([#829](https://github.com/MattJColes/lgtmaybe/issues/829)) ([ccac651](https://github.com/MattJColes/lgtmaybe/commit/ccac6516050b4c4ae6810566035eca92b4d174e3))
+* move long design history from the largest modules into docs ([#854](https://github.com/MattJColes/lgtmaybe/issues/854)) ([39b51ae](https://github.com/MattJColes/lgtmaybe/commit/39b51aec0bbc7aa76cf3fb8ba005602e29e0bc73)), closes [#840](https://github.com/MattJColes/lgtmaybe/issues/840)
+* turn the ollama guide into a run-locally guide for ollama, llama.cpp and vLLM ([#843](https://github.com/MattJColes/lgtmaybe/issues/843)) ([4709365](https://github.com/MattJColes/lgtmaybe/commit/4709365419dc5e3ae229663932dfbc162295747b))
+
+## [2.14.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.13.0...lgtmaybe-v2.14.0) (2026-10-16)
+
+
+### Features
+
+* **forgejo:** keyless Bedrock, Azure and Vertex from a runner's OIDC token ([#823](https://github.com/MattJColes/lgtmaybe/issues/823)) ([75147cf](https://github.com/MattJColes/lgtmaybe/commit/75147cf610cd51732094e7f264e06be1880e4089))
+* **forgejo:** review Forgejo pull requests from Forgejo Actions ([#822](https://github.com/MattJColes/lgtmaybe/issues/822)) ([a6d00b0](https://github.com/MattJColes/lgtmaybe/commit/a6d00b0fbd32c375c0841619ea1bbb94be2e02f0))
+* review stacked pull requests ([#781](https://github.com/MattJColes/lgtmaybe/issues/781)) ([52af2f4](https://github.com/MattJColes/lgtmaybe/commit/52af2f421b02958b4c770058c9a6c2f72ad305cf))
+
+
+### Bug Fixes
+
+* **azure_devops:** count open finding threads in the PR context ([#793](https://github.com/MattJColes/lgtmaybe/issues/793)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **config:** reject a non-positive timeout at the config boundary ([#802](https://github.com/MattJColes/lgtmaybe/issues/802)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* disclose a temperature withheld under extended thinking ([#801](https://github.com/MattJColes/lgtmaybe/issues/801)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* **engine:** arbitrate opposed findings before the location merge ([#786](https://github.com/MattJColes/lgtmaybe/issues/786)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **engine:** budget the reflection audit diff to the input budget ([#797](https://github.com/MattJColes/lgtmaybe/issues/797)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **engine:** cap scan findings after diff scoping, not before ([#788](https://github.com/MattJColes/lgtmaybe/issues/788)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **engine:** keep scan findings on files triage or the cap dropped ([#789](https://github.com/MattJColes/lgtmaybe/issues/789)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **engine:** prefer the anchored finding when deduping a shared location ([#785](https://github.com/MattJColes/lgtmaybe/issues/785)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **engine:** rebuild the per-batch blocks for each split piece ([#799](https://github.com/MattJColes/lgtmaybe/issues/799)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* escape the describe fallback text before posting it ([#791](https://github.com/MattJColes/lgtmaybe/issues/791)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* escape the finding path rendered in body-section bullets ([#790](https://github.com/MattJColes/lgtmaybe/issues/790)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* fail fast on a response with no choices ([#800](https://github.com/MattJColes/lgtmaybe/issues/800)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* **github:** gate resolve-on-fix on a completed run ([#783](https://github.com/MattJColes/lgtmaybe/issues/783)) ([bd7aba4](https://github.com/MattJColes/lgtmaybe/commit/bd7aba4ff4941115c1d155f4272037d20d83320d)), closes [#747](https://github.com/MattJColes/lgtmaybe/issues/747)
+* **github:** keep validated resolution inside the incremental scope ([#784](https://github.com/MattJColes/lgtmaybe/issues/784)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* **gitlab:** record a posted note in the run's notes cache ([#805](https://github.com/MattJColes/lgtmaybe/issues/805)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* keep a split piece's retry when a fallback model is configured ([#798](https://github.com/MattJColes/lgtmaybe/issues/798)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* read branch-mode head text from HEAD, not the working tree ([#795](https://github.com/MattJColes/lgtmaybe/issues/795)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* redact five secret shapes the pattern battery missed ([#792](https://github.com/MattJColes/lgtmaybe/issues/792)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* refuse a GitLab served under a sub-path on gitlab-ci ([#806](https://github.com/MattJColes/lgtmaybe/issues/806)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* require a self-note's formatting error to belong to the model's reply ([#804](https://github.com/MattJColes/lgtmaybe/issues/804)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* run slash commands only on created issue_comment events ([#807](https://github.com/MattJColes/lgtmaybe/issues/807)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* run the ast-grep subprocess on a scrubbed environment ([#808](https://github.com/MattJColes/lgtmaybe/issues/808)) ([b74c3e2](https://github.com/MattJColes/lgtmaybe/commit/b74c3e2de4bf24c2f03affbbf1238d41639f5cf9))
+* **static-analysis:** anchor zizmor findings on the Primary location ([#787](https://github.com/MattJColes/lgtmaybe/issues/787)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+* surface a hung local git as a ClickException ([#796](https://github.com/MattJColes/lgtmaybe/issues/796)) ([3cfc1e3](https://github.com/MattJColes/lgtmaybe/commit/3cfc1e3bbea31bab4724ff48d841fd2a6f64f69d))
+
+
+### Documentation
+
+* **openspec:** propose Forgejo Actions support ([#821](https://github.com/MattJColes/lgtmaybe/issues/821)) ([5d0b766](https://github.com/MattJColes/lgtmaybe/commit/5d0b7660e973081451291cd6d45b36009a225459))
+
+## [2.13.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.12.0...lgtmaybe-v2.13.0) (2026-10-16)
+
+
+### Features
+
+* **engine:** add architecture review lens ([#734](https://github.com/MattJColes/lgtmaybe/issues/734)) ([111d3df](https://github.com/MattJColes/lgtmaybe/commit/111d3dfc38a9e311109c522601eea46b19602ce0))
+* **engine:** arbitrate opposing findings and refresh ponytail lens for ponytail 5 ([#731](https://github.com/MattJColes/lgtmaybe/issues/731)) ([b2e5f8d](https://github.com/MattJColes/lgtmaybe/commit/b2e5f8d365c2b1bb5145fc296b56fccbe4cbd6cb))
+* **engine:** write findings any engineer can act on ([#736](https://github.com/MattJColes/lgtmaybe/issues/736)) ([afa9f0d](https://github.com/MattJColes/lgtmaybe/commit/afa9f0d8dcc6f6f59397df1cda44c5aa03cd4b67))
+* **static-analysis:** static analysis now runs on every review by default, and every tool's output is a hint the reviewing model checks rather than a posted finding. Turn it off with `static_analysis.enabled: false` or `--no-static-analysis`, or post a tool directly with `static_analysis.tool_mode` ([#779](https://github.com/MattJColes/lgtmaybe/issues/779)) ([5671ce8](https://github.com/MattJColes/lgtmaybe/commit/5671ce8d46c8444abef9b6eb65fc92895b86e7fe))
+
+
+### Bug Fixes
+
+* **action:** stop the review container before revoking its token ([#745](https://github.com/MattJColes/lgtmaybe/issues/745)) ([e15e373](https://github.com/MattJColes/lgtmaybe/commit/e15e373bf071591bf75727e030c2d88119ece60c))
+* **comment:** drop em dashes from the text lgtmaybe posts ([#746](https://github.com/MattJColes/lgtmaybe/issues/746)) ([2fe41a4](https://github.com/MattJColes/lgtmaybe/commit/2fe41a48c0e6f727110a613f74a1f0b0bb1eda5b))
+* **risk:** count *.jest.* files as tests, thanks [@kukielp](https://github.com/kukielp) ([#730](https://github.com/MattJColes/lgtmaybe/issues/730)) ([5e945a0](https://github.com/MattJColes/lgtmaybe/commit/5e945a0323c7bd8a4c89531ace6aacb8d8342930))
+
+
+### Documentation
+
+* add a glossary, a docs style guide and a readability gate ([#737](https://github.com/MattJColes/lgtmaybe/issues/737)) ([0dee3a0](https://github.com/MattJColes/lgtmaybe/commit/0dee3a044103e8357d9fabc3f5ee13222d2c2ff5))
+* add a What's New list and a Changelog page to the docs site ([#732](https://github.com/MattJColes/lgtmaybe/issues/732)) ([43dc53d](https://github.com/MattJColes/lgtmaybe/commit/43dc53d64b5608a913126e1d07c0473d094c20d8))
+* **agents:** cut AGENTS.md to the rules an agent acts on ([#742](https://github.com/MattJColes/lgtmaybe/issues/742)) ([f197899](https://github.com/MattJColes/lgtmaybe/commit/f1978996a7417ee28965366cfc8ecdeced7020a6))
+* drop lines about how the docs are built ([#738](https://github.com/MattJColes/lgtmaybe/issues/738)) ([e500665](https://github.com/MattJColes/lgtmaybe/commit/e5006656bc9b5d1c14e2082d7fe3b316135d61e6))
+* rename CLAUDE.md to AGENTS.md ([#739](https://github.com/MattJColes/lgtmaybe/issues/739)) ([fbd41ba](https://github.com/MattJColes/lgtmaybe/commit/fbd41ba3727c6b13ff6aa9c3ad9575fdf0c4ca98))
+* rewrite the configuration and feature guides in plain language ([#744](https://github.com/MattJColes/lgtmaybe/issues/744)) ([0b8bf4d](https://github.com/MattJColes/lgtmaybe/commit/0b8bf4df81cb57c03d10fcfba624c9350c4ea468))
+* rewrite the homepage, README, tutorial and explanation pages in plain language ([#741](https://github.com/MattJColes/lgtmaybe/issues/741)) ([ac92c47](https://github.com/MattJColes/lgtmaybe/commit/ac92c476b0af05bbf5add407b8e16053aac26d9f))
+* rewrite the install, provider and host guides in plain language ([#743](https://github.com/MattJColes/lgtmaybe/issues/743)) ([2542169](https://github.com/MattJColes/lgtmaybe/commit/2542169eb84fd96429c9f9f6863aaa7d7385a2fe))
+
+## [2.12.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.11.1...lgtmaybe-v2.12.0) (2026-10-13)
+
+
+### Features
+
+* **azure-devops:** resolve finding threads once they are fixed ([#725](https://github.com/MattJColes/lgtmaybe/issues/725)) ([8834d94](https://github.com/MattJColes/lgtmaybe/commit/8834d9478ebaf87956936c26fb2f4e9aea5ae408))
+* **azure-devops:** review Azure DevOps Repos pull requests ([#698](https://github.com/MattJColes/lgtmaybe/issues/698)) ([daea409](https://github.com/MattJColes/lgtmaybe/commit/daea409d80513c592fd6fa75d1e639d6cb834fe9))
+* calibrate reviews with a project profile ([#687](https://github.com/MattJColes/lgtmaybe/issues/687)) ([04a3a1c](https://github.com/MattJColes/lgtmaybe/commit/04a3a1cdd07cc4a751acc5bd212f1605a15046fd))
+* **cli:** add --format sarif for code-scanning upload ([#694](https://github.com/MattJColes/lgtmaybe/issues/694)) ([f742b48](https://github.com/MattJColes/lgtmaybe/commit/f742b48d6b85c1cc546903ed0168249c84b96777))
+* **cli:** first-run configuration: detecting config init, progressive help, no llama3 default ([#696](https://github.com/MattJColes/lgtmaybe/issues/696)) ([ac3af9f](https://github.com/MattJColes/lgtmaybe/commit/ac3af9f658a6c97e5312e27c20ae073dfd782f00))
+* **cli:** serve local reviews to coding agents over MCP ([#695](https://github.com/MattJColes/lgtmaybe/issues/695)) ([73a4f42](https://github.com/MattJColes/lgtmaybe/commit/73a4f42d677a8d8ba25aa2d9ebf95fb445a834ff))
+* **gitlab:** incremental re-review and thumbs-down feedback ([#697](https://github.com/MattJColes/lgtmaybe/issues/697)) ([c70fa37](https://github.com/MattJColes/lgtmaybe/commit/c70fa373320ca5dec8bcccc4c8612434a2053008))
+* pre-commit framework hooks and a local --fail-on exit code ([#693](https://github.com/MattJColes/lgtmaybe/issues/693)) ([d6d44da](https://github.com/MattJColes/lgtmaybe/commit/d6d44da8e39e37d8be4d003b449fbe75357c713d))
+* **provider:** say when a configured temperature never reached the model ([#692](https://github.com/MattJColes/lgtmaybe/issues/692)) ([5b315a7](https://github.com/MattJColes/lgtmaybe/commit/5b315a742f91f31d764900332d432d2c2247cf37))
+* **provider:** step reasoning effort only to levels the model accepts ([#690](https://github.com/MattJColes/lgtmaybe/issues/690)) ([f5f5507](https://github.com/MattJColes/lgtmaybe/commit/f5f55077bc38875982be26f822da0c0bd22970e0))
+
+
+### Bug Fixes
+
+* **cli:** refuse non-github.com hosts for GitHub PR URLs ([#707](https://github.com/MattJColes/lgtmaybe/issues/707)) ([dea30fe](https://github.com/MattJColes/lgtmaybe/commit/dea30fee3cfea31b5bbc3b9b4dd258d551c0cc30))
+* **compress:** split diff and file text on newline only ([#713](https://github.com/MattJColes/lgtmaybe/issues/713)) ([2ac53b8](https://github.com/MattJColes/lgtmaybe/commit/2ac53b84900d50c41a7c52a09dd1e8d6b97ffc62))
+* **engine:** a rescued split piece doesn't re-send the oversized whole batch ([#712](https://github.com/MattJColes/lgtmaybe/issues/712)) ([7dd9f69](https://github.com/MattJColes/lgtmaybe/commit/7dd9f698737ac054cb9db16f34e42181307f55c9))
+* **engine:** filter before dedupe, keep distinct scan hits, gate unattributed code-health ([#717](https://github.com/MattJColes/lgtmaybe/issues/717)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **forge:** trust only lgtmaybe's own comments for ids and upserts ([#721](https://github.com/MattJColes/lgtmaybe/issues/721)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **gitea:** don't stop paging at a short page ([#714](https://github.com/MattJColes/lgtmaybe/issues/714)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **gitea:** only collaborators with write access can run slash commands ([#706](https://github.com/MattJColes/lgtmaybe/issues/706)) ([50079e3](https://github.com/MattJColes/lgtmaybe/commit/50079e390101a38ad398ad97f966f549999fa7c8))
+* **gitea:** refresh the overview on a push, which Gitea reports as synchronized ([#701](https://github.com/MattJColes/lgtmaybe/issues/701)) ([944540f](https://github.com/MattJColes/lgtmaybe/commit/944540f10c7e064b27174f93f7ea798b140200e9))
+* **github:** don't overwrite a completed summary when a run fails ([#722](https://github.com/MattJColes/lgtmaybe/issues/722)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **github:** read the last watermark and strip forged ones from model prose ([#699](https://github.com/MattJColes/lgtmaybe/issues/699)) ([0a2dc74](https://github.com/MattJColes/lgtmaybe/commit/0a2dc74aa403ffb04cd77ab63c90db765f849bcc))
+* **local:** don't let a user's textconv filter rewrite the local diff ([#729](https://github.com/MattJColes/lgtmaybe/issues/729)) ([a78f514](https://github.com/MattJColes/lgtmaybe/commit/a78f5144e1e828f8a702f37b6805be87f0952b59))
+* **local:** pin git diff output format against user config ([#708](https://github.com/MattJColes/lgtmaybe/issues/708)) ([e4806e7](https://github.com/MattJColes/lgtmaybe/commit/e4806e71b27a06cbcdf836becdfcd6801da04a24))
+* **logging:** actually redact registered secrets from logs ([#716](https://github.com/MattJColes/lgtmaybe/issues/716)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* never report LGTM when nothing was reviewed ([#720](https://github.com/MattJColes/lgtmaybe/issues/720)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **overview:** render paths as single-line, escaped code spans ([#719](https://github.com/MattJColes/lgtmaybe/issues/719)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **parse:** one invalid finding no longer drops its siblings ([#705](https://github.com/MattJColes/lgtmaybe/issues/705)) ([c08178e](https://github.com/MattJColes/lgtmaybe/commit/c08178e89da5bbf65fa594185018367940d14666))
+* **provider:** drop prompt_cache_key when an endpoint rejects it ([#711](https://github.com/MattJColes/lgtmaybe/issues/711)) ([35f7b09](https://github.com/MattJColes/lgtmaybe/commit/35f7b0904de596070fdfabfab35ad15ef12cd437))
+* **provider:** fit a small context window instead of keeping the 100k default ([#709](https://github.com/MattJColes/lgtmaybe/issues/709)) ([b28da17](https://github.com/MattJColes/lgtmaybe/commit/b28da175fe8b00f1197f2463be95a34a3f4f97ae))
+* **provider:** handle Azure and Vertex ambient auth edge cases ([#710](https://github.com/MattJColes/lgtmaybe/issues/710)) ([6e79063](https://github.com/MattJColes/lgtmaybe/commit/6e79063acb0d85348ab0b45ee2780fe68d880c65))
+* **provider:** honour reflect_model and triage_model ([#702](https://github.com/MattJColes/lgtmaybe/issues/702)) ([4ab4d03](https://github.com/MattJColes/lgtmaybe/commit/4ab4d030631745bead98fa13e034a70665374557))
+* **redact:** stop at line ends, bound the PEM scan, catch quoted keys ([bee1c81](https://github.com/MattJColes/lgtmaybe/commit/bee1c81fea6850590beccc4fe55e2b29043cba8e))
+* **risk:** security path signal matches words, not substrings; label scanner security hits ([#715](https://github.com/MattJColes/lgtmaybe/issues/715)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **static-analysis:** the PR can't reconfigure or blind its own scanners ([#718](https://github.com/MattJColes/lgtmaybe/issues/718)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+* **suppress:** a PR-authored pragma can't hide high/critical security findings ([03d5869](https://github.com/MattJColes/lgtmaybe/commit/03d5869738085188df6fc271e3b4b354f77baced))
+* trust only the finding ids the adapter appends, not ones in a suggestion ([#724](https://github.com/MattJColes/lgtmaybe/issues/724)) ([fee4cb9](https://github.com/MattJColes/lgtmaybe/commit/fee4cb9602771f88042087919b8ac0a937c6fecf))
+
+
+### Performance Improvements
+
+* **github:** post re-run findings in one review; skip deleted files' head text ([#723](https://github.com/MattJColes/lgtmaybe/issues/723)) ([a412155](https://github.com/MattJColes/lgtmaybe/commit/a412155b58f776c2f5499bef2a63896c4d106ecb))
+
+
+### Dependencies
+
+* bump the python-dependencies group across 1 directory with 13 updates ([#686](https://github.com/MattJColes/lgtmaybe/issues/686)) ([4a331ce](https://github.com/MattJColes/lgtmaybe/commit/4a331ce7d1a71baf621696086958d31a7cab2aee))
+
+
+### Documentation
+
+* full clarity and accuracy pass across the docs tree ([#689](https://github.com/MattJColes/lgtmaybe/issues/689)) ([100d087](https://github.com/MattJColes/lgtmaybe/commit/100d0870fc8bab1f8d50fb165094798189d07ced))
+* **gitlab,gitea:** warn that MR/PR pipelines run the request's own CI config ([#700](https://github.com/MattJColes/lgtmaybe/issues/700)) ([98a5d76](https://github.com/MattJColes/lgtmaybe/commit/98a5d7657b9c0abfae5bbe014e37a033495de727))
+* refresh model ids for litellm 1.104 ([#691](https://github.com/MattJColes/lgtmaybe/issues/691)) ([44d9643](https://github.com/MattJColes/lgtmaybe/commit/44d9643c11fab70e540d1394e5608c8c0b376b79))
+
+## [2.11.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.11.0...lgtmaybe-v2.11.1) (2026-10-12)
+
+
+### Bug Fixes
+
+* bind review summaries to authenticated native heads ([#684](https://github.com/MattJColes/lgtmaybe/issues/684)) ([0867057](https://github.com/MattJColes/lgtmaybe/commit/0867057981fa3a845242ba14d281c80cad39c294))
+* update vulnerable release dependencies ([#685](https://github.com/MattJColes/lgtmaybe/issues/685)) ([879e4cc](https://github.com/MattJColes/lgtmaybe/commit/879e4cc9a5be9a5d4c451a7ea9fa7a1afcec2f2a))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 7 updates plus urllib3 to 2.8.0 ([#681](https://github.com/MattJColes/lgtmaybe/issues/681)) ([66f1fff](https://github.com/MattJColes/lgtmaybe/commit/66f1fffff03966e85d2917bef60830a603dba913))
+
+## [2.11.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.10.0...lgtmaybe-v2.11.0) (2026-09-30)
+
+
+### Features
+
+* **risk:** risk-of-change verdict on every review ([#678](https://github.com/MattJColes/lgtmaybe/issues/678)) ([efc4e3f](https://github.com/MattJColes/lgtmaybe/commit/efc4e3fa1f9d4f2df611ff999b509dee46a1864d))
+
+## [2.10.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.9.1...lgtmaybe-v2.10.0) (2026-09-30)
+
+
+### Features
+
+* **overview:** skip the auto overview when the PR already diagrams the change ([#675](https://github.com/MattJColes/lgtmaybe/issues/675)) ([c32c70c](https://github.com/MattJColes/lgtmaybe/commit/c32c70c0a48396ad453374c289d4b624198accaa))
+
+
+### Documentation
+
+* **release:** winget token needs the workflow scope ([#676](https://github.com/MattJColes/lgtmaybe/issues/676)) ([a3b71bd](https://github.com/MattJColes/lgtmaybe/commit/a3b71bdf0d433b27738a1d3dad3f592ec73f8378))
+
+## [2.9.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.9.0...lgtmaybe-v2.9.1) (2026-09-30)
+
+
+### Bug Fixes
+
+* **parse:** ignore engine-owned fields a reviewing model fills in ([#673](https://github.com/MattJColes/lgtmaybe/issues/673)) ([9569687](https://github.com/MattJColes/lgtmaybe/commit/95696870d793da44572d14f9ca708c73a1547505))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 6 updates ([#672](https://github.com/MattJColes/lgtmaybe/issues/672)) ([bf97f7d](https://github.com/MattJColes/lgtmaybe/commit/bf97f7dca3d840ad87861570634a23e292e85d90))
+
+## [2.9.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.8.5...lgtmaybe-v2.9.0) (2026-09-26)
+
+
+### Features
+
+* **release:** publish linux/arm64 image alongside amd64 ([#671](https://github.com/MattJColes/lgtmaybe/issues/671)) ([072b421](https://github.com/MattJColes/lgtmaybe/commit/072b421fdde915d5834777edc4c1b4a008edc8ac))
+
+
+### Documentation
+
+* refresh model recommendations from 2.8.5 benchmarks ([#668](https://github.com/MattJColes/lgtmaybe/issues/668)) ([f23bea4](https://github.com/MattJColes/lgtmaybe/commit/f23bea447547eb10203a33c2e4a7675e0215d6e5))
+* simplify guidance and clarify privacy scope ([#670](https://github.com/MattJColes/lgtmaybe/issues/670)) ([1a8dc33](https://github.com/MattJColes/lgtmaybe/commit/1a8dc3375c4871428ef8a5a37314347bfcc083b3))
+
+## [2.8.5](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.8.4...lgtmaybe-v2.8.5) (2026-09-20)
+
+
+### Bug Fixes
+
+* **github:** skip, not fail, when GitHub refuses to serve a PR's diff ([#665](https://github.com/MattJColes/lgtmaybe/issues/665)) ([381ef96](https://github.com/MattJColes/lgtmaybe/commit/381ef9661f4c5bcca952fbfc0189d453556344a7))
+* retain fetched grounding in large-diff reflection rechecks ([#667](https://github.com/MattJColes/lgtmaybe/issues/667)) ([a6ac60f](https://github.com/MattJColes/lgtmaybe/commit/a6ac60f95fd180093756e5d5bbadf27c29ca27b5))
+
+## [2.8.4](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.8.3...lgtmaybe-v2.8.4) (2026-09-20)
+
+
+### Bug Fixes
+
+* **engine:** retry a reasoning-bound step-down once with reasoning off ([#661](https://github.com/MattJColes/lgtmaybe/issues/661)) ([c53d5ac](https://github.com/MattJColes/lgtmaybe/commit/c53d5ac6eadbd4223426555bd02024d4ef1790be))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 8 updates plus anyio to 4.14.2 ([#664](https://github.com/MattJColes/lgtmaybe/issues/664)) ([5703a0e](https://github.com/MattJColes/lgtmaybe/commit/5703a0e5129bb002382d3c49ebe486ffd6f9a927))
+
+## [2.8.3](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.8.2...lgtmaybe-v2.8.3) (2026-09-19)
+
+
+### Bug Fixes
+
+* **engine:** an active change is not evidence on its own, and unfit means could not fit ([#657](https://github.com/MattJColes/lgtmaybe/issues/657)) ([7e08c85](https://github.com/MattJColes/lgtmaybe/commit/7e08c85b15bd04e4ab0e8ce05a3f7312a02117f1))
+
+## [2.8.2](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.8.1...lgtmaybe-v2.8.2) (2026-09-19)
+
+
+### Bug Fixes
+
+* **engine:** a model's note to itself never posts, and the summary names the lenses that ran ([#655](https://github.com/MattJColes/lgtmaybe/issues/655)) ([d770c07](https://github.com/MattJColes/lgtmaybe/commit/d770c07ca87fd119f0f0d74ac3f0e72e9080c40b))
+
+## [2.8.1](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.8.0...lgtmaybe-v2.8.1) (2026-09-17)
+
+
+### Bug Fixes
+
+* **engine:** remedy a parser-detected truncation like any other ([#652](https://github.com/MattJColes/lgtmaybe/issues/652)) ([48b7694](https://github.com/MattJColes/lgtmaybe/commit/48b769472509f5b9b3c425ee3110acd6655cac91))
+* **provider:** walk the structured-output ladder on every trigger ([#654](https://github.com/MattJColes/lgtmaybe/issues/654)) ([eb86515](https://github.com/MattJColes/lgtmaybe/commit/eb865153000d663c22938756c9caa8eeaea5a163))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 8 updates ([#650](https://github.com/MattJColes/lgtmaybe/issues/650)) ([9ab9242](https://github.com/MattJColes/lgtmaybe/commit/9ab92422d6a4366386b886bc03fae7f229a8ecdc))
+* raise litellm floor to 1.101.0 for corrected price map ([#653](https://github.com/MattJColes/lgtmaybe/issues/653)) ([916d4cf](https://github.com/MattJColes/lgtmaybe/commit/916d4cff73e1c248177980d67f354407814cf95f))
+
+## [2.8.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.7.0...lgtmaybe-v2.8.0) (2026-09-08)
+
+
+### Features
+
+* estimate and report review cost in the profile ([#645](https://github.com/MattJColes/lgtmaybe/issues/645)) ([9fb52b8](https://github.com/MattJColes/lgtmaybe/commit/9fb52b8dbdd527994dd1f0a0cc0c4dbd58040cff))
+* **provider:** use litellm's capability map for schema, window, and thinking ([#647](https://github.com/MattJColes/lgtmaybe/issues/647)) ([22f4820](https://github.com/MattJColes/lgtmaybe/commit/22f4820678b2ae39b42f8d45db06f7baabe4b966))
+
+
+### Dependencies
+
+* bump the python-dependencies group with 9 updates ([#649](https://github.com/MattJColes/lgtmaybe/issues/649)) ([9ff8bb8](https://github.com/MattJColes/lgtmaybe/commit/9ff8bb888510f33de026e7ac58a363b9efc61f6a))
+
+
+### Documentation
+
+* add GLM-5.3 Flash benchmark results and the silent structured-output failure mode ([#648](https://github.com/MattJColes/lgtmaybe/issues/648)) ([e761d6d](https://github.com/MattJColes/lgtmaybe/commit/e761d6d67fcd62c0e964bc87ed886f89cd861c90))
+
 ## [2.7.0](https://github.com/MattJColes/lgtmaybe/compare/lgtmaybe-v2.6.2...lgtmaybe-v2.7.0) (2026-09-02)
 
 

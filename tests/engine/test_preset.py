@@ -17,7 +17,9 @@ from lgtmaybe.core.models import (
     Severity,
 )
 from lgtmaybe.engine import LLMReviewEngine
-from lgtmaybe.engine.engine import _build_lenses
+from lgtmaybe.engine.feature_completeness import SiteEvidence
+from lgtmaybe.engine.injection import wrap_sibling_sites
+from lgtmaybe.engine.lenses import _build_lenses
 from lgtmaybe.providers.factory import cheaper_reflect_sibling
 from tests.conftest import make_cfg
 from tests.fakes import FakeProvider
@@ -31,13 +33,18 @@ _CTX = PRContext(
     pr_number=1,
 )
 _CTX_WITH_INTENT = _CTX.model_copy(update={"title": "Fix pagination"})
+_SITES = SiteEvidence(
+    block=wrap_sibling_sites("New member `zai` ...\n--- src/factory.py ---\n4 | openai"),
+    shown={"src/factory.py": {4: "openai"}},
+    member_paths=frozenset({"src/models.py"}),
+)
 
 
 class TestFastLensGrouping:
     def test_default_preset_is_fast(self) -> None:
         assert make_cfg().preset is ReviewPreset.fast
 
-    _FOUR = ["security", "correctness", "code-health", "artefacts"]
+    _FIVE = ["security", "correctness", "code-health", "artefacts", "architecture"]
 
     @pytest.mark.parametrize(
         "overrides",
@@ -49,20 +56,20 @@ class TestFastLensGrouping:
         ],
         ids=["ollama-auto", "cloud-auto", "cloud-serial", "local-parallel"],
     )
-    def test_fast_builds_the_same_four_lenses_on_every_configuration(
+    def test_fast_builds_the_same_five_lenses_on_every_configuration(
         self, overrides: dict[str, object]
     ) -> None:
         """The lens set is a property of the preset, not of how many workers
-        happen to be available: one concern per call, four calls, everywhere."""
+        happen to be available: one concern per call, five calls, everywhere."""
         lenses = _build_lenses(make_cfg(**overrides), has_intent=False)
-        assert [lens.id for lens in lenses] == self._FOUR
+        assert [lens.id for lens in lenses] == self._FIVE
 
     def test_fast_covers_every_built_in_category(self) -> None:
-        """Four distinct lenses cover the nine everyday categories — nothing that
-        used to be reviewed silently stops being reviewed. Spec is the tenth and
+        """Five distinct lenses cover the ten everyday categories — nothing that
+        used to be reviewed silently stops being reviewed. Spec is the eleventh and
         the exception: it has its own call, and only when a spec matches the PR,
         so it is passed here as present for the coverage claim to mean anything."""
-        lenses = _build_lenses(make_cfg(), has_intent=True, has_spec=True)
+        lenses = _build_lenses(make_cfg(), has_intent=True, has_spec=True, sites=_SITES)
         covered: set[str] = set()
         for lens in lenses:
             covered.add(lens.id)
@@ -90,7 +97,9 @@ class TestFastLensGrouping:
         assert "stated intent" not in plain["correctness"].user_block
 
     def test_full_preset_builds_one_lens_per_category(self) -> None:
-        lenses = _build_lenses(make_cfg(preset="full"), has_intent=True, has_spec=True)
+        lenses = _build_lenses(
+            make_cfg(preset="full"), has_intent=True, has_spec=True, sites=_SITES
+        )
         assert [lens.id for lens in lenses] == [c.value for c in ReviewCategory]
         assert {"tests", "documentation"} <= {lens.id for lens in lenses}
 
@@ -104,12 +113,53 @@ class TestFastLensGrouping:
         assert [lens.id for lens in lenses] == ["security", "performance"]
 
     @pytest.mark.parametrize("provider", [Provider.ollama, Provider.openai])
-    def test_fast_review_makes_four_calls_on_any_provider(self, provider: Provider) -> None:
-        """Worker count changes how the four calls are scheduled, never how many
-        there are — a single-slot provider runs the same four, serially."""
+    def test_fast_review_makes_five_calls_on_any_provider(self, provider: Provider) -> None:
+        """Worker count changes how the five calls are scheduled, never how many
+        there are — a single-slot provider runs the same five, serially."""
         fake = FakeProvider()
         LLMReviewEngine(fake).review(_CTX, make_cfg(provider=provider))
-        assert len(fake.calls) == 4
+        assert len(fake.calls) == 5
+
+
+class TestFeatureCompletenessGating:
+    """5.2: a default lens, gated on evidence under every preset."""
+
+    def test_fast_without_evidence_is_unchanged(self) -> None:
+        lenses = _build_lenses(make_cfg(), has_intent=False)
+        assert "feature-completeness" not in [lens.id for lens in lenses]
+
+    def test_fast_with_evidence_adds_one_call_on_the_member_batches(self) -> None:
+        lenses = _build_lenses(make_cfg(), has_intent=False, sites=_SITES)
+        assert [lens.id for lens in lenses] == [*TestFastLensGrouping._FIVE, "feature-completeness"]
+        lens = lenses[-1]
+        assert lens.only_paths == frozenset({"src/models.py"})
+        assert _SITES.block in lens.user_block
+        assert lens.user_block.index(_SITES.block) < lens.user_block.index(
+            "## Feature completeness"
+        )
+        # Every other lens runs on every batch.
+        assert all(other.only_paths is None for other in lenses[:-1])
+
+    def test_full_without_evidence_skips_it(self) -> None:
+        lenses = _build_lenses(make_cfg(preset="full"), has_intent=True, has_spec=True)
+        assert "feature-completeness" not in [lens.id for lens in lenses]
+
+    def test_the_switch_turns_it_off(self) -> None:
+        for preset in ("fast", "full"):
+            cfg = make_cfg(preset=preset, feature_completeness=False)
+            lenses = _build_lenses(cfg, has_intent=False, sites=_SITES)
+            assert "feature-completeness" not in [lens.id for lens in lenses]
+
+    def test_an_explicit_list_runs_it_only_when_listed(self) -> None:
+        without = make_cfg(categories=[ReviewCategory.security])
+        assert [lens.id for lens in _build_lenses(without, has_intent=False, sites=_SITES)] == [
+            "security"
+        ]
+        listed = make_cfg(categories=[ReviewCategory.security, ReviewCategory.feature_completeness])
+        assert [lens.id for lens in _build_lenses(listed, has_intent=False, sites=_SITES)] == [
+            "security",
+            "feature-completeness",
+        ]
 
 
 class TestMergedCategoryStamping:
@@ -195,26 +245,25 @@ def test_lenses_narrow_dependency_health_when_a_scanner_covers_it() -> None:
         StaticAnalysisTool,
         ToolMode,
     )
-    from lgtmaybe.engine.engine import _build_lenses
+    from lgtmaybe.engine.lenses import _build_lenses
 
     def _lens_text(cfg: ReviewConfig) -> str:
         return " ".join(lens.user_block for lens in _build_lenses(cfg, has_intent=False))
 
-    off = ReviewConfig(provider=Provider.ollama, model="llama3")
-    assert "known-vulnerable" in _lens_text(off)
+    # Default: osv-scanner runs as a hint, so the model still reports advisories.
+    default = ReviewConfig(provider=Provider.ollama, model="llama3")
+    assert "known-vulnerable" in _lens_text(default)
 
-    sa = off.static_analysis.model_copy(
-        update={"enabled": True, "tools": [StaticAnalysisTool.osv_scanner]}
-    )
-    on = off.model_copy(update={"static_analysis": sa})
-    assert "known-vulnerable" not in _lens_text(on)
-
-    # Demoted to a hint, the model is back to being the only reporter.
-    hinted = on.model_copy(
+    sa = default.static_analysis.model_copy(
         update={
-            "static_analysis": sa.model_copy(
-                update={"tool_mode": {StaticAnalysisTool.osv_scanner: ToolMode.hint}}
-            )
+            "enabled": True,
+            "tools": [StaticAnalysisTool.osv_scanner],
+            "tool_mode": {StaticAnalysisTool.osv_scanner: ToolMode.finding},
         }
     )
-    assert "known-vulnerable" in _lens_text(hinted)
+    posting = default.model_copy(update={"static_analysis": sa})
+    assert "known-vulnerable" not in _lens_text(posting)
+
+    # Switched off, the opt-in no longer covers anything.
+    off = posting.model_copy(update={"static_analysis": sa.model_copy(update={"enabled": False})})
+    assert "known-vulnerable" in _lens_text(off)

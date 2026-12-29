@@ -8,15 +8,23 @@ findings reach the review by the tool's mode: `hint` formats them as untrusted
 HINTS for the lens prompts ("confirm, contextualise, or discard"), raising
 recall on the deterministic bugs LLMs miss while letting the model suppress raw
 linter noise; `finding` maps them straight onto review findings with no model
-call at all, for tools whose claims need no interpretation (see `_DEFAULT_MODE`).
+call at all. Every tool defaults to `hint`; `finding` is a per-tool opt-in (see
+`_DEFAULT_MODE`).
 
 Sandboxing posture:
 
 - tools are external binaries discovered on PATH — a missing tool is skipped
   silently, so a minimal install degrades to no hints;
 - subprocesses get a **scrubbed environment** (PATH plus process-critical
-  Windows variables when applicable; no proxy vars or cloud credentials;
-  user profile/config roots pinned inside the sandbox) and a hard timeout;
+  Windows variables when applicable; no proxy vars or cloud credentials; an
+  empty home directory apart from the corpus as the user profile and config
+  root, and no Python user site) and a hard timeout;
+- the corpus is PR-authored, so no tool may take its config, ignore files or
+  inline ignore pragmas from it: each argv pins a sandbox-owned config outside
+  the corpus and switches ignore-file discovery and inline pragmas off, and the
+  two files no flag can override are withheld from the corpus (see
+  `_WITHHELD_NAMES`). Two pragmas have no off switch: mypy's `# type: ignore`
+  and ast-grep's `ast-grep-ignore`;
 - semgrep always runs against LOCAL rules — the bundled MIT pack by default,
   or `semgrep_rules` — never its registry configs (``--config auto``), which
   fetch over the network;
@@ -33,7 +41,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +50,7 @@ from typing import Any, NamedTuple
 from lgtmaybe.core.diff import is_scannable_manifest
 from lgtmaybe.core.logging import get_logger
 from lgtmaybe.core.models import (
-    _SCAN_CATEGORY_PREFIX,
+    SCAN_CATEGORY_PREFIX,
     ReviewConfig,
     ReviewFinding,
     Severity,
@@ -58,7 +66,7 @@ _WINDOWS = os.name == "nt"
 # Hard per-tool wall-clock cap: a hung linter must never hang the review. Large
 # enough that semgrep over a many-file change still finishes — a tool killed
 # mid-scan degrades to no hints at all, silently.
-_TOOL_TIMEOUT = 180
+TOOL_TIMEOUT = 180
 
 # Ceiling on hints handed to the prompts, most severe first. Beyond this a
 # noisy lint run is compressed rather than allowed to crowd out the diff.
@@ -68,33 +76,45 @@ MAX_HINTS = 50
 # pass through the model, so nothing else bounds them: one over-broad rule pack
 # on a large PR would otherwise open a comment per hit and burn the reviewer's
 # credibility in a single run. Far below MAX_HINTS on purpose — a hint costs a
-# few prompt tokens, a comment costs a human's attention.
+# few prompt tokens, a comment costs a human's attention. Applied by the engine
+# AFTER it scopes scan findings to the diff, so the cap is spent on findings
+# that can actually post.
 MAX_SCAN_FINDINGS = 20
 
 # How each tool's findings reach the review when the user has not overridden it.
 #
-# The split is "does this tool make a claim that is true or false with no
-# interpretation?". A secret is committed or it isn't; the user's own structural
-# rule matched or it didn't — routing those through a model to be "confirmed"
-# adds latency and a chance of the model talking itself out of a real hit. A
-# ruff lint or a SAST heuristic is the opposite: often technically true and
-# beside the point, which is exactly what the model is good at filtering.
+# Every tool defaults to `hint`. One path for every tool: the model sees each
+# deterministic hit beside the code it is about, and confirms, contextualises or
+# discards it, so nothing posts without a model having read it in context. A
+# user who wants a tool to post directly opts it in per tool, e.g.
+# `tool_mode: {gitleaks: finding}`.
+#
+# Hints on files no batch holds (an osv-scanner advisory against a lockfile,
+# which is never reviewed) ride the first batch's security lens instead; see
+# `engine._unbatched_hint_block`.
+#
+# The trade-off, stated honestly: in hint mode the model can talk itself out of
+# a real hit (a committed secret is there or it isn't). That is why `finding`
+# mode stays available, to post a tool's hits with no model in the way.
 _DEFAULT_MODE: dict[StaticAnalysisTool, ToolMode] = {
     StaticAnalysisTool.ruff: ToolMode.hint,
     StaticAnalysisTool.bandit: ToolMode.hint,
     StaticAnalysisTool.mypy: ToolMode.hint,
     StaticAnalysisTool.semgrep: ToolMode.hint,
-    StaticAnalysisTool.gitleaks: ToolMode.finding,
-    StaticAnalysisTool.zizmor: ToolMode.finding,
-    StaticAnalysisTool.ast_grep: ToolMode.finding,
-    StaticAnalysisTool.osv_scanner: ToolMode.finding,
+    StaticAnalysisTool.gitleaks: ToolMode.hint,
+    StaticAnalysisTool.zizmor: ToolMode.hint,
+    StaticAnalysisTool.ast_grep: ToolMode.hint,
+    StaticAnalysisTool.osv_scanner: ToolMode.hint,
+    StaticAnalysisTool.oasdiff: ToolMode.hint,
+    StaticAnalysisTool.buf: ToolMode.hint,
 }
 
-# Category prefix for a finding that came from a tool rather than a lens. Keeps
-# `finding_rules` able to target a specific scanner, and keeps scan findings out
-# of the built-in defect categories whose failure_scenario gate they'd fail.
-# Defined in core.models so the CustomLens validator can reserve it there.
-SCAN_CATEGORY_PREFIX = _SCAN_CATEGORY_PREFIX
+# Tools that compare a file's base text with its head text rather than scan one
+# corpus. They need the base, which this runner never has, so it leaves them to
+# `contract_diff.run_contract_analysis`.
+CONTRACT_TOOLS: frozenset[StaticAnalysisTool] = frozenset(
+    {StaticAnalysisTool.oasdiff, StaticAnalysisTool.buf}
+)
 
 # Scanners whose findings can never anchor to a changed line, by construction.
 # A CVE is about the dependency, not about a position in a resolved lockfile —
@@ -103,7 +123,7 @@ SCAN_CATEGORY_PREFIX = _SCAN_CATEGORY_PREFIX
 # scan findings to changed lines; the stricter unanchored severity floor then
 # keeps them to advisories worth acting on.
 UNANCHORABLE_SCAN_CATEGORIES: frozenset[str] = frozenset(
-    {f"{_SCAN_CATEGORY_PREFIX}{StaticAnalysisTool.osv_scanner.value}"}
+    {f"{SCAN_CATEGORY_PREFIX}{StaticAnalysisTool.osv_scanner.value}"}
 )
 
 # Every tool that grades its own findings names the rungs from this set, and on
@@ -200,6 +220,20 @@ _SPECS: dict[StaticAnalysisTool, _Spec] = {
 }
 
 
+# osv-scanner reports whether it ran through its exit status: 0 nothing found, 1
+# vulnerabilities found, 128 no packages to check. Anything else is an error, a
+# missing offline database among them, and its empty report is not a clean one.
+_OSV_SCANNED = frozenset({0, 1})
+_OSV_NO_PACKAGES = 128
+# With a database for only some of the ecosystems, 2.0.2 still exits 1 and pins
+# advisories on the wrong packages. Only this stderr line gives that away. It is
+# matched at the start of a line: elsewhere the text can be a PR's file name.
+_OSV_MISSING_DATABASE = "could not load db for"
+# A manifest 2.0.2 cannot parse is skipped with this line. The other manifests
+# are still checked, so their advisories stand, but the scan is incomplete.
+_OSV_UNREAD_MANIFEST = "Error during extraction:"
+
+
 @dataclass(frozen=True)
 class ToolFinding:
     """One deterministic tool finding, mapped onto the shared severity scale."""
@@ -212,6 +246,16 @@ class ToolFinding:
     severity: Severity
 
 
+class ScanResults(list[ToolFinding]):
+    """Tool findings, plus whether the dependency scan failed to answer."""
+
+    def __init__(
+        self, findings: Iterable[ToolFinding] = (), *, dependency_scan_failed: bool = False
+    ) -> None:
+        super().__init__(findings)
+        self.dependency_scan_failed = dependency_scan_failed
+
+
 def run_static_analysis(file_contents: dict[str, str], cfg: ReviewConfig) -> list[ToolFinding]:
     """Run the enabled tools over *file_contents* and return their findings.
 
@@ -219,15 +263,19 @@ def run_static_analysis(file_contents: dict[str, str], cfg: ReviewConfig) -> lis
     (the default), there are no file texts, or no enabled tool is installed.
     Every per-tool failure (missing binary, crash, timeout, garbage output)
     degrades to no hints from that tool; static analysis is grounding, never
-    worth failing a review over.
+    worth failing a review over. A dependency scan that ran and failed is also
+    flagged on the returned `ScanResults`, so the summary can say so: the model
+    cannot stand in for an advisory database.
     """
     sa = cfg.static_analysis
-    # `not sa.tools` guards the executor below (max_workers must be > 0) and,
+    tools = [tool for tool in sa.tools if tool not in CONTRACT_TOOLS]
+    # `not tools` guards the executor below (max_workers must be > 0) and,
     # more usefully, skips writing a corpus nothing would ever read.
-    if not sa.enabled or not sa.tools or not file_contents:
+    if not sa.enabled or not tools or not file_contents:
         return []
 
     findings: list[ToolFinding] = []
+    dependency_scan_failed = False
     # Two directories, deliberately siblings. Tools that report to a file rather
     # than stdout (gitleaks) must not write into the corpus: the tools run
     # concurrently over that same tree, so a report landing there would be
@@ -237,24 +285,35 @@ def run_static_analysis(file_contents: dict[str, str], cfg: ReviewConfig) -> lis
         tempfile.TemporaryDirectory(prefix="lgtmaybe-sa-", ignore_cleanup_errors=True) as tmp,
         tempfile.TemporaryDirectory(prefix="lgtmaybe-report-", ignore_cleanup_errors=True) as rpt,
     ):
-        root = Path(tmp)
+        # Resolved: tools report resolved paths, so on a symlinked temp dir
+        # (macOS's /var -> /private/var) an unresolved root never relativises.
+        root = Path(tmp).resolve()
         report_dir = Path(rpt)
-        written = _write_corpus(root, file_contents)
+        written = write_corpus(root, file_contents)
         if not written:
             return []
         # Each tool is an independent subprocess reading the same corpus
-        # read-only, and each carries its own _TOOL_TIMEOUT — run serially their
+        # read-only, and each carries its own TOOL_TIMEOUT — run serially their
         # worst cases stack. `map` yields in submission order, so the hint list
         # stays ordered by `sa.tools` whatever order the processes finish in:
         # hints feed the prompt, and a prompt that reorders run to run would
         # bust the shared-prefix cache for nothing.
-        with ThreadPoolExecutor(max_workers=len(sa.tools)) as pool:
+        with ThreadPoolExecutor(max_workers=len(tools)) as pool:
             for tool_findings in pool.map(
-                lambda tool: _run_tool(tool, root, report_dir, written, cfg), sa.tools
+                lambda tool: _run_tool(tool, root, report_dir, written, cfg), tools
             ):
                 findings.extend(tool_findings)
+                if isinstance(tool_findings, ScanResults):
+                    dependency_scan_failed |= tool_findings.dependency_scan_failed
+    return ScanResults(above_floor(findings, cfg), dependency_scan_failed=dependency_scan_failed)
 
-    # Per-tool floors win over the global floor, in either direction.
+
+def above_floor(findings: list[ToolFinding], cfg: ReviewConfig) -> list[ToolFinding]:
+    """Drop findings below their tool's severity floor; log what was kept.
+
+    Per-tool floors win over the global floor, in either direction.
+    """
+    sa = cfg.static_analysis
     floors = {tool.value: floor for tool, floor in sa.tool_min_severity.items()}
     kept = [f for f in findings if f.severity >= floors.get(f.tool, sa.min_severity)]
     dropped = len(findings) - len(kept)
@@ -335,6 +394,11 @@ def tool_review_findings(
     the category is namespaced per tool, and a finding whose line does not exist
     in the fetched text is dropped rather than anchored to a guess.
 
+    Uncapped by design: the cap bounds POSTED comments, and the engine scopes
+    scan findings to the diff before capping them (step 6b/6c in ``review``) —
+    capping here would spend the cap on off-diff hits the engine is about to
+    drop, starving the one new hit the PR actually added.
+
     The anchor is the source line, redacted. Redaction is not optional here and
     is not only a safety measure: the engine re-anchors against the **redacted**
     diff (``engine.review`` snaps against ``redact(ctx.diff)``), so a raw anchor
@@ -362,19 +426,13 @@ def tool_review_findings(
                 title=f"{finding.tool}: {finding.rule}",
                 body=(
                     f"{redact(finding.message)}\n\n"
-                    f"Reported by `{finding.tool}` (rule `{finding.rule}`) — a deterministic "
+                    f"Reported by `{finding.tool}` (rule `{finding.rule}`): a deterministic "
                     "scan, not a model judgement."
                 ),
                 anchor=redact(anchor),
                 category=f"{SCAN_CATEGORY_PREFIX}{finding.tool}",
             )
         )
-        if len(kept) == MAX_SCAN_FINDINGS:
-            _log.info(
-                "scan findings capped",
-                extra={"kept": MAX_SCAN_FINDINGS, "considered": len(ordered)},
-            )
-            break
     return kept
 
 
@@ -388,7 +446,9 @@ def _corpus_line(finding: ToolFinding, file_contents: dict[str, str]) -> str | N
     text = file_contents.get(finding.path)
     if text is None:
         return None
-    lines = text.splitlines()
+    # On "\n" alone, as tools number lines and core/diffparse splits them —
+    # splitlines() also breaks on a form feed, shifting every anchor below one.
+    lines = text.removesuffix("\n").split("\n") if text else []
     if not 1 <= finding.line <= len(lines):
         _log.info(
             "scan finding points outside the fetched text — dropping",
@@ -416,7 +476,27 @@ def format_hints(findings: list[ToolFinding]) -> str:
     )
 
 
-def _write_corpus(root: Path, file_contents: dict[str, str]) -> list[str]:
+# PR files a tool would read as its own config and that no flag can switch off:
+# semgrep always honours a root `.semgrepignore`, and gitleaks reads the scanned
+# dir's `.gitleaksignore` even beside `--gitleaks-ignore-path`. Every other
+# tool's config is pinned in its argv (see `_pin`); these are kept out of the
+# corpus instead — the model still reviews them in the diff.
+_WITHHELD_NAMES = frozenset({".semgrepignore", ".gitleaksignore"})
+
+
+def _pin(report_dir: Path, name: str, text: str) -> str:
+    """Write a sandbox-owned tool config into *report_dir*; return its path.
+
+    The corpus is PR-authored, and every tool discovers config from the tree it
+    scans — a PR could otherwise switch off the very rule that flags it. The
+    report dir is never scanned, so a config pinned there is ours alone.
+    """
+    path = report_dir / name
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def write_corpus(root: Path, file_contents: dict[str, str]) -> list[str]:
     """Write the fetched file texts under *root*, refusing paths that escape it.
 
     Paths come from PR data, so a hostile ``../…`` or absolute path must never
@@ -429,11 +509,34 @@ def _write_corpus(root: Path, file_contents: dict[str, str]) -> list[str]:
         if rel.anchor or ".." in rel.parts:
             _log.warning("skipping unsafe static-analysis path", extra={"path": path})
             continue
+        if rel.name in _WITHHELD_NAMES:
+            _log.info("withholding tool config from the corpus", extra={"path": path})
+            continue
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
         written.append(path)
     return written
+
+
+def find_tool(tool: StaticAnalysisTool, cfg: ReviewConfig) -> str | None:
+    """The tool's binary on PATH, or None (logged) when it is not installed.
+
+    A finding-mode tool produces no hints to miss — it produces no findings,
+    which is a coverage hole rather than lost grounding. Say so at warning
+    level, but only when the user asked for this tool by name: `tools` defaults
+    to every member, so a default config on a machine with one linter installed
+    would otherwise warn about all the others.
+    """
+    binary = shutil.which(tool.value)
+    if binary is None:
+        sa = cfg.static_analysis
+        named = "tools" in sa.model_fields_set and tool in sa.tools
+        loud = mode_for(tool, cfg) is ToolMode.finding and (named or tool in sa.tool_mode)
+        (_log.warning if loud else _log.info)(
+            "static-analysis tool not installed — skipping", extra={"tool": tool.value}
+        )
+    return binary
 
 
 def _run_tool(
@@ -447,19 +550,8 @@ def _run_tool(
     if not _has_relevant_input(tool, paths):
         _log.info("no relevant files for tool — skipping", extra={"tool": tool.value})
         return []
-    binary = shutil.which(tool.value)
+    binary = find_tool(tool, cfg)
     if binary is None:
-        # A finding-mode tool produces no hints to miss — it produces no
-        # findings, which is a coverage hole rather than lost grounding. Say so
-        # at warning level, but only when the user asked for this tool by name:
-        # `tools` defaults to every member, so a default config on a machine
-        # with one linter installed would otherwise warn about all the others.
-        sa = cfg.static_analysis
-        named = "tools" in sa.model_fields_set and tool in sa.tools
-        loud = mode_for(tool, cfg) is ToolMode.finding and (named or tool in sa.tool_mode)
-        (_log.warning if loud else _log.info)(
-            "static-analysis tool not installed — skipping", extra={"tool": tool.value}
-        )
         return []
 
     # Report file for tools that write findings to a path rather than stdout.
@@ -474,10 +566,30 @@ def _run_tool(
             "json",
             "--exit-zero",
             "--no-cache",
+            # --isolated drops config files but not ignore files: a PR-added
+            # `.ignore` would still hide the files it names.
+            "--no-respect-gitignore",
+            # A `# noqa` in the corpus is the PR waving its own finding through.
+            "--ignore-noqa",
             ".",
         ]
     elif tool is StaticAnalysisTool.bandit:
-        argv = [binary, "-f", "json", "-q", "-r", "."]
+        argv = [
+            binary,
+            "-f",
+            "json",
+            "-q",
+            # Without --ini bandit adopts any `.bandit` it finds in the corpus.
+            "--ini",
+            _pin(report_dir, "bandit.ini", "[bandit]\n"),
+            # Empty, replacing the default exclude list: its ".git" entry is a
+            # substring match, so it silently skipped everything under .github/.
+            "--exclude=",
+            # Likewise an inline `# nosec`.
+            "--ignore-nosec",
+            "-r",
+            ".",
+        ]
     elif tool is StaticAnalysisTool.mypy:
         # The corpus holds only the CHANGED files, so everything they import is
         # absent by construction. Without these flags mypy reports one error per
@@ -486,12 +598,10 @@ def _run_tool(
         # it chasing sibling modules that were never fetched. What survives is
         # exactly what it can prove from a single file's own text — which is where
         # the unguarded-Optional bugs live.
-        mypy_config = report_dir / "mypy.ini"
-        mypy_config.write_text("[mypy]\n", encoding="utf-8")
         argv = [
             binary,
             "--config-file",
-            str(mypy_config),
+            _pin(report_dir, "mypy.ini", "[mypy]\n"),
             "--output",
             "json",
             "--ignore-missing-imports",
@@ -521,13 +631,19 @@ def _run_tool(
             "json",
             "--report-path",
             str(report),
+            # The default rules, never a PR-added `.gitleaks.toml`, and no inline
+            # `gitleaks:allow` — a secret the PR waves through itself is still a
+            # committed secret. (`.gitleaksignore` is withheld from the corpus.)
+            "--config",
+            _pin(report_dir, "gitleaks.toml", "[extend]\nuseDefault = true\n"),
+            "--ignore-gitleaks-allow",
         ]
     elif tool is StaticAnalysisTool.osv_scanner:
         # --offline-vulnerabilities uses a LOCAL database only. Never
         # --download-offline-databases: that fetches, and the sandbox has no
         # network. With no database present osv reports nothing, which is why a
         # configured-but-unseeded scanner must not read as a clean bill of
-        # health — see the missing-database notice.
+        # health: the exit status is checked below.
         argv = [
             binary,
             "scan",
@@ -538,6 +654,12 @@ def _run_tool(
             # The corpus is loose files, not a resolvable project: without this
             # osv tries to resolve transitive dependencies, which needs network.
             "--no-resolve",
+            # An empty config overrides every PR-added `osv-scanner.toml`, whose
+            # IgnoredVulns / PackageOverrides would hide advisories; --no-ignore
+            # stops a `.gitignore` from hiding the manifest itself.
+            "--config",
+            _pin(report_dir, "osv-scanner.toml", ""),
+            "--no-ignore",
             ".",
         ]
     elif tool is StaticAnalysisTool.ast_grep:
@@ -549,12 +671,42 @@ def _run_tool(
             return []
         # Deliberately a copy of scripts/check_spec_drift.py's invocation rather
         # than an import: that script lives outside the package and importing it
-        # would put a dev tool on the runtime import path. Keep the two in step.
-        argv = [binary, "scan", "--rule", str(Path(rules).resolve()), "--json=compact", "."]
+        # would put a dev tool on the runtime import path. Keep the two in step —
+        # except the config pin and --no-ignore flags below, which exist because
+        # this corpus is PR-authored; the drift script scans our own repo.
+        argv = [
+            binary,
+            "scan",
+            "--rule",
+            str(Path(rules).resolve()),
+            # Our own root config, or a PR-added `sgconfig.yml` is adopted —
+            # one `languageGlobs` entry re-types every .py file and blinds it.
+            "-c",
+            _pin(report_dir, "sgconfig.yml", "ruleDirs: []\n"),
+            # Hidden dirs (.github/) are skipped by default and `.ignore` files
+            # are honoured; the corpus is exactly the files under review.
+            "--no-ignore=hidden",
+            "--no-ignore=dot",
+            "--json=compact",
+            ".",
+        ]
     elif tool is StaticAnalysisTool.zizmor:
         # --offline forbids the online audits that resolve actions against the
         # GitHub API; --no-progress keeps the machine-readable output clean.
-        argv = [binary, "--format", "json", "--no-progress", "--offline", "."]
+        # --no-config / --no-ignores: a PR-added zizmor.yml or an inline
+        # `# zizmor: ignore[...]` must not disable the audit of that PR's
+        # workflows; --collect=all stops a `.gitignore` from hiding them.
+        argv = [
+            binary,
+            "--format",
+            "json",
+            "--no-progress",
+            "--offline",
+            "--no-config",
+            "--no-ignores",
+            "--collect=all",
+            ".",
+        ]
     else:  # semgrep
         # Unset now means the bundled MIT pack, not "skip". Before, semgrep sat
         # out every review unless someone configured rules, which nobody did —
@@ -573,22 +725,44 @@ def _run_tool(
             # one puts it there — and semgrep would then honour it and silently
             # skip the very files under review.
             "--no-git-ignore",
+            # And an inline `# nosemgrep` / `# nosem`.
+            "--disable-nosem",
             "--config",
             str(semgrep_rules),
             ".",
         ]
 
     try:
-        result = subprocess.run(  # noqa: S603 — argv is built above, never from PR data
-            argv,
-            cwd=str(root),
-            env=_scrubbed_env(root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_TOOL_TIMEOUT,
-        )
+        # A home of its own, never the corpus: a tool reads config and start-up
+        # files from there, and every file in the corpus is the PR author's.
+        with tempfile.TemporaryDirectory(
+            prefix="lgtmaybe-home-", ignore_cleanup_errors=True
+        ) as home:
+            result = subprocess.run(  # noqa: S603 — argv is built above, never from PR data
+                argv,
+                cwd=str(root),
+                env=scrubbed_env(Path(home)),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TOOL_TIMEOUT,
+            )
+        unread_manifest = False
+        if tool is StaticAnalysisTool.osv_scanner:
+            lines = result.stderr.splitlines()
+            missing_database = any(line.startswith(_OSV_MISSING_DATABASE) for line in lines)
+            unread_manifest = any(line.startswith(_OSV_UNREAD_MANIFEST) for line in lines)
+            errored = result.returncode not in _OSV_SCANNED | {_OSV_NO_PACKAGES}
+            if errored or missing_database or unread_manifest:
+                _log.warning(
+                    "dependency scan failed",
+                    extra={"tool": tool.value, "returncode": result.returncode},
+                )
+            if errored or missing_database:
+                return ScanResults(dependency_scan_failed=True)
+            if result.returncode == _OSV_NO_PACKAGES:
+                return ScanResults(dependency_scan_failed=unread_manifest)
         # Tools that report to a path leave stdout empty. Explicit encoding: the
         # Windows leg runs with locale-default encoding and a bare read_text()
         # there is exactly what tests/test_code_quality.py fails the build over.
@@ -597,7 +771,8 @@ def _run_tool(
             if tool is StaticAnalysisTool.gitleaks
             else result.stdout
         )
-        return _parse_output(tool, raw, root)
+        parsed = _parse_output(tool, raw, root)
+        return ScanResults(parsed, dependency_scan_failed=True) if unread_manifest else parsed
     except Exception as exc:  # noqa: BLE001 — grounding is best-effort, never fatal
         # str(exc) only — never stdout/stderr, which for a secret scanner can
         # quote the credential it just found.
@@ -605,19 +780,28 @@ def _run_tool(
             "static-analysis tool failed — skipping",
             extra={"tool": tool.value, "error": str(exc)[:200]},
         )
-        return []
+        return ScanResults(dependency_scan_failed=tool is StaticAnalysisTool.osv_scanner)
 
 
-def _scrubbed_env(root: Path) -> dict[str, str]:
+def scrubbed_env(home: Path) -> dict[str, str]:
     """A minimal subprocess environment: nothing to phone home with.
 
-    POSIX retains only PATH. Windows also needs a small set of process-critical
-    system variables; user profile/config roots stay pinned inside the sandbox.
-    Proxy variables, cloud credentials, and tokens are always dropped.
+    Shared by every engine subprocess that scans untrusted text (static
+    analysis, the risk scan, ast-grep), so the scrubbing policy has one
+    definition. POSIX retains only PATH. Windows also needs a small set of
+    process-critical
+    system variables. Proxy variables, cloud credentials, and tokens are always
+    dropped.
+
+    *home* becomes the user profile/config root. Pass a sandbox directory that
+    holds no untrusted file: tools load settings, and Python runs start-up
+    files, from there.
     """
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "HOME": str(root),
+        "HOME": str(home),
+        # A user-site `.pth` or `usercustomize` runs at interpreter start-up.
+        "PYTHONNOUSERSITE": "1",
         "NO_COLOR": "1",
         # Belt and braces for semgrep even with --metrics=off.
         "SEMGREP_SEND_METRICS": "off",
@@ -643,9 +827,9 @@ def _scrubbed_env(root: Path) -> dict[str, str]:
     env.update({key: value for key, value in system_vars.items() if value is not None})
     env.update(
         {
-            "USERPROFILE": str(root),
-            "APPDATA": str(root),
-            "LOCALAPPDATA": str(root),
+            "USERPROFILE": str(home),
+            "APPDATA": str(home),
+            "LOCALAPPDATA": str(home),
         }
     )
     return env
@@ -718,14 +902,20 @@ def _osv_findings(data: dict[str, Any], root: Path) -> list[ToolFinding]:
 def _zizmor_finding(item: dict[str, Any]) -> ToolFinding:
     """Map one zizmor audit hit onto the shared scale.
 
-    Two shape traps, both load-bearing: ``start_point.row`` is **0-based**, and
-    the path hides under a single-key enum wrapper (``Local``/``Remote``) whose
-    inner key varies by input kind — so read the one value rather than guessing
-    the name.
+    Three shape traps, all load-bearing: ``start_point.row`` is **0-based**, the
+    path hides under a single-key enum wrapper (``Local``/``Remote``) whose
+    inner key varies by input kind, and the first location is usually the
+    ``Hidden`` one ("this step" / "this workflow") — the ``Primary`` one points
+    at the offending line, so anchoring on ``locations[0]`` lands the comment
+    on an unchanged line and the engine drops it as off-diff.
     """
-    location = item.get("locations") or [{}]
-    concrete = location[0].get("concrete", {}).get("location", {})
-    key = location[0].get("symbolic", {}).get("key", {})
+    locations = item.get("locations") or [{}]
+    chosen = next(
+        (loc for loc in locations if loc.get("symbolic", {}).get("kind") == "Primary"),
+        locations[0],
+    )
+    concrete = chosen.get("concrete", {}).get("location", {})
+    key = chosen.get("symbolic", {}).get("key", {})
     inner: Any = next(iter(key.values()), {}) if isinstance(key, dict) else {}
     path = next(iter(inner.values()), "") if isinstance(inner, dict) else ""
     severity = str(item.get("determinations", {}).get("severity", "")).upper()

@@ -9,7 +9,14 @@ from __future__ import annotations
 
 import pytest
 
-from lgtmaybe.core.forge import Forge, PRLocator, parse_pr_url, token_env_var
+from lgtmaybe.core.forge import (
+    GHES_UNSUPPORTED,
+    Forge,
+    PRLocator,
+    parse_pr_url,
+    token_env_var,
+    token_env_vars,
+)
 
 
 class TestParsePRUrl:
@@ -38,9 +45,94 @@ class TestParsePRUrl:
             forge=Forge.gitea, host="gitea.example.com", repo="org/repo", number=9
         )
 
+    def test_parses_an_azure_devops_pull_request(self) -> None:
+        """Organisation, project, and repository all travel in ``repo``."""
+        located = parse_pr_url("https://dev.azure.com/acme/Payments/_git/api/pullrequest/42")
+        assert located == PRLocator(
+            forge=Forge.azure_devops, host="dev.azure.com", repo="acme/Payments/api", number=42
+        )
+
+    def test_parses_a_legacy_visualstudio_pull_request(self) -> None:
+        """The legacy host carries the organisation in its subdomain."""
+        located = parse_pr_url("https://acme.visualstudio.com/Payments/_git/api/pullrequest/7")
+        assert located == PRLocator(
+            forge=Forge.azure_devops,
+            host="acme.visualstudio.com",
+            repo="acme/Payments/api",
+            number=7,
+        )
+
+    def test_azure_devops_segments_are_decoded(self) -> None:
+        """Project names may contain spaces; the locator carries them readable."""
+        located = parse_pr_url(
+            "https://dev.azure.com/acme/My%20Project/_git/my%20repo/pullrequest/3?_a=files"
+        )
+        assert located.repo == "acme/My Project/my repo"
+        assert located.number == 3
+
+    def test_azure_devops_short_form_names_the_project_after_the_repo(self) -> None:
+        """Azure DevOps drops the project segment when it equals the repo name."""
+        located = parse_pr_url("https://dev.azure.com/acme/_git/api/pullrequest/5")
+        assert located.repo == "acme/api/api"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://dev.azure.com/acme/Payments/_git/api",
+            "https://dev.azure.com/acme/Payments/_git/api/pullrequest/abc",
+            "https://dev.azure.com/acme/Payments/_git/api/pullrequests",
+            "https://dev.azure.com/_git/api/pullrequest/1",
+            "https://dev.azure.com/acme/%2E%2E/_git/api/pullrequest/1",
+            "https://dev.azure.com/acme/a/b/_git/api/pullrequest/1",
+            "https://dev.azure.com/acme/Payments/_git/a%2Fb/pullrequest/1",
+        ],
+    )
+    def test_rejects_malformed_azure_devops_urls(self, url: str) -> None:
+        with pytest.raises(ValueError):
+            parse_pr_url(url)
+
+    def test_azure_devops_server_is_named_as_unsupported(self) -> None:
+        """An on-premises collection is recognisable, so say why it is refused."""
+        with pytest.raises(ValueError, match="Azure DevOps Server"):
+            parse_pr_url(
+                "https://tfs.corp.example/tfs/DefaultCollection/Proj/_git/api/pullrequest/1"
+            )
+
     def test_rejects_a_url_that_is_not_a_pull_request(self) -> None:
         with pytest.raises(ValueError, match="Could not parse"):
             parse_pr_url("https://github.com/org/repo")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://ghe.acme.io/acme/api/pull/12",
+            "https://github.com.evil.example/acme/api/pull/12",
+            "https://token@github.com/acme/api/pull/12",
+        ],
+    )
+    def test_refuses_a_github_url_on_any_other_host(self, url: str) -> None:
+        """The GitHub gateway always calls api.github.com with GITHUB_TOKEN.
+
+        Accepting another host's URL would send that token to github.com for a
+        repo the user never named — refuse it, as the Action path refuses GHES.
+        """
+        with pytest.raises(ValueError, match="GitHub Enterprise Server is not supported"):
+            parse_pr_url(url)
+
+    @pytest.mark.parametrize("host", ["github.com", "www.github.com", "GitHub.com"])
+    def test_accepts_github_dot_com(self, host: str) -> None:
+        located = parse_pr_url(f"https://{host}/org/repo/pull/42")
+        assert (located.forge, located.repo, located.number) == (Forge.github, "org/repo", 42)
+
+    def test_accepts_a_trailing_tab_segment(self) -> None:
+        """A URL copied from the Files tab still names the same PR."""
+        located = parse_pr_url("https://github.com/org/repo/pull/42/files")
+        assert (located.repo, located.number) == ("org/repo", 42)
+
+    def test_the_host_is_the_url_host_not_a_path_segment(self) -> None:
+        """A Gitea served under a sub-path must not turn that segment into the host."""
+        with pytest.raises(ValueError, match="Could not parse"):
+            parse_pr_url("https://example.com/gitea/org/repo/pulls/1")
 
     def test_the_error_names_every_supported_url_shape(self) -> None:
         """The message has to be actionable on whichever host the user is on."""
@@ -50,6 +142,14 @@ class TestParsePRUrl:
         assert "/pull/" in message
         assert "/merge_requests/" in message
         assert "/pulls/" in message
+        assert "/pullrequest/" in message
+
+    def test_messages_name_forgejo_beside_gitea(self) -> None:
+        """Forgejo rides the Gitea adapter, so its users must see their host named."""
+        with pytest.raises(ValueError) as excinfo:
+            parse_pr_url("nonsense")
+        assert "Forgejo" in str(excinfo.value)
+        assert "Forgejo" in GHES_UNSUPPORTED
 
 
 class TestTokenEnvVar:
@@ -61,6 +161,7 @@ class TestTokenEnvVar:
             (Forge.github, "GITHUB_TOKEN"),
             (Forge.gitlab, "GITLAB_TOKEN"),
             (Forge.gitea, "GITEA_TOKEN"),
+            (Forge.azure_devops, "AZURE_DEVOPS_TOKEN"),
         ],
     )
     def test_names_the_conventional_variable(self, forge: Forge, expected: str) -> None:
@@ -72,7 +173,16 @@ class TestTokenEnvVar:
             "GITHUB_TOKEN",
             "GITLAB_TOKEN",
             "GITEA_TOKEN",
+            "AZURE_DEVOPS_TOKEN",
         }
+
+    def test_azure_devops_also_accepts_the_pipeline_access_token(self) -> None:
+        """A PAT wins when both are set; the pipeline's own token is the fallback."""
+        assert token_env_vars(Forge.azure_devops) == ("AZURE_DEVOPS_TOKEN", "SYSTEM_ACCESSTOKEN")
+
+    def test_other_forges_read_exactly_one_variable(self) -> None:
+        for forge in (Forge.github, Forge.gitlab, Forge.gitea):
+            assert token_env_vars(forge) == (token_env_var(forge),)
 
 
 class TestGatewayRegistry:
@@ -124,6 +234,28 @@ class TestGatewayRegistry:
         )
 
         assert gateway._api.startswith("http://git.acme.internal:3000/")
+
+    def test_the_azure_devops_builder_addresses_the_organisation(self) -> None:
+        from lgtmaybe.cli import gateway_builder
+        from lgtmaybe.core.models import ReviewConfig
+
+        located = parse_pr_url("https://dev.azure.com/acme/My%20Project/_git/api/pullrequest/4")
+        build = gateway_builder(located.forge)
+        assert build is not None
+        gateway = build(located, "token", ReviewConfig(provider="ollama", model="llama3"))
+        assert gateway._repo_api == (
+            "https://dev.azure.com/acme/My%20Project/_apis/git/repositories/api"
+        )
+
+    def test_the_legacy_azure_devops_host_is_kept(self) -> None:
+        from lgtmaybe.cli import gateway_builder
+        from lgtmaybe.core.models import ReviewConfig
+
+        located = parse_pr_url("https://acme.visualstudio.com/Proj/_git/api/pullrequest/4")
+        build = gateway_builder(located.forge)
+        assert build is not None
+        gateway = build(located, "token", ReviewConfig(provider="ollama", model="llama3"))
+        assert gateway._repo_api == "https://acme.visualstudio.com/Proj/_apis/git/repositories/api"
 
     def test_the_gitlab_builder_preserves_an_http_origin(self) -> None:
         from lgtmaybe.cli import gateway_builder

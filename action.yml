@@ -15,7 +15,7 @@ inputs:
     required: false
     default: ""
   preset:
-    description: "Review preset. fast (the default) covers all nine categories in four model calls, one per concern: security, correctness (stated intent folds in), code health (performance/complexity/ponytail/deprecation), and artefacts (tests/documentation). The same four run on every provider — worker count changes only how they are scheduled. full runs one call per lens for release branches and deep audits. An explicit categories list in .lgtmaybe.yml overrides the preset."
+    description: "Review preset. fast (the default) covers all ten categories in five model calls, one per concern: security, correctness (stated intent folds in), code health (performance/complexity/ponytail/deprecation), artefacts (tests/documentation), and architecture. The same five run on every provider — worker count changes only how they are scheduled. full runs one call per lens for release branches and deep audits. An explicit categories list in .lgtmaybe.yml overrides the preset."
     required: false
     default: ""
   fallback_model:
@@ -70,16 +70,20 @@ inputs:
     description: "Token budget per model call before the diff is split into batches (any provider). Leave empty for the default (100000)."
     required: false
     default: ""
+  max_files:
+    description: "Review at most this many changed files (riskiest first when triage_model is set); the review posts a \"reviewed top N of M\" notice when it cuts any. Leave empty for the default (50)."
+    required: false
+    default: ""
   max_tokens:
-    description: "Cap the tokens each model call may generate (any provider). Leave empty to send no cap, so the model's own ceiling applies. Set it on a prepaid route like OpenRouter, which reserves prompt + max_tokens against your balance before generating and assumes the model's full ceiling when the request omits it."
+    description: "Cap the tokens each model call may generate (any provider). Leave empty for the provider default: ollama, openai-compatible and openrouter get a 16384-token ceiling (OpenRouter reserves prompt + max_tokens against a prepaid balance); every other provider keeps the model's own ceiling. 0 sends no cap."
     required: false
     default: ""
   reasoning_effort:
-    description: "Bound what a reasoning model spends thinking per call: none, minimal, low, medium, high, xhigh, or default. Leave empty to send nothing, so the route's own default applies. Use it when lens calls truncate or run long — max_tokens caps thinking and findings together and the model spends the thinking first, so raising the cap grows the reasoning rather than the answer."
+    description: "Bound what a reasoning model spends thinking per call: none, minimal, low, medium, high, xhigh, max, or default. Leave empty to send nothing, so the route's own default applies. Use it when lens calls truncate or run long — max_tokens caps thinking and findings together and the model spends the thinking first, so raising the cap grows the reasoning rather than the answer."
     required: false
     default: ""
   max_concurrency:
-    description: "Concurrent review calls across the whole fan-out (all batches and lenses share one pool). Leave empty for the provider-aware default: 8 for cloud providers, 1 for ollama and openai-compatible (a single-slot llama.cpp/LM Studio server wants 1; raise it explicitly for a batching vLLM server)."
+    description: "Concurrent review calls across the whole fan-out (all batches and lenses share one pool). Leave empty for the default of 6 on every provider. Set 1 for a single-slot llama.cpp/LM Studio server; raise it on a high rate tier or a batching vLLM server."
     required: false
     default: ""
   resolve_fixed:
@@ -98,6 +102,10 @@ inputs:
     description: "When a review call's reply can't be parsed into findings, send the reply back once — with the schema, without the diff — asking for it in the required shape. A model that answered with real review in the wrong wrapper is billed for it either way; without this all of it is discarded. On by default; set to false to disable. Costs nothing on a healthy run: it fires only on a call that already failed."
     required: false
     default: ""
+  retry_raised_ceiling:
+    description: "When thinking fills the default output cap on OpenRouter or an OpenAI-compatible endpoint, retry once at 49,152 tokens before lowering effort. Off by default. Never raises a configured max_tokens."
+    required: false
+    default: ""
   retry_without_schema:
     description: "Last resort when a reply won't parse and the reformat above couldn't fix it: re-run that one lens without response_format, on the theory that provider-native schema enforcement is what broke a reply the prompt would otherwise have got right. On by default; set to false to disable. Bounded to one re-run per lens, and only offered to a call that actually sent the schema — so a run with structured_output off pays nothing. A re-run that works marks the model, so later calls skip the schema instead of failing the same way."
     required: false
@@ -106,20 +114,28 @@ inputs:
     description: "Let a review lens defer ONCE for bounded, read-only codebase context: instead of hedging or dropping a finding that hinges on code outside the diff, the lens names the files (or symbols) it must read, lgtmaybe fetches them read-only, and re-runs that one lens with them. Off by default — it costs at most one extra model call per (batch, lens); set to true to trade tokens for cross-file recall."
     required: false
     default: ""
+  related_tests:
+    description: "Find the existing test files that reference the functions this PR changes (searched with ast-grep in a read-only shallow clone of the base branch) and show up to three of them to the tests lens and the reflection audit, so a coverage finding about them is checked against the real tests instead of dropped as unseen. On by default. Each related-test block uses up to 4,000 tokens. Set to false to disable discovery."
+    required: false
+    default: ""
+  feature_completeness:
+    description: "When the PR adds a member to a set (an enum value, a constant, a mapping key), search a read-only shallow clone of the base branch for unchanged files that list the set's other members but not the new one, and ask one focused call whether each needs it. Findings post in the review body, at most medium and at most three per review. On by default, and it costs a call only when such a file is found; set to false to disable."
+    required: false
+    default: ""
   symbol_resolution:
     description: "During reflection, use ast-grep to resolve a deferred finding's referenced symbol to the file that defines it — searched in a read-only shallow clone of the PR's base branch — so the auditor re-judges a cross-file finding against the real definition. On by default; set to false to disable."
     required: false
     default: ""
   incremental:
-    description: "Commit-scoped incremental review: on a synchronize push, review only the diff of the commits added since the last completed review instead of the whole PR. Auto by default (on for synchronize, full review everywhere else); set to true/false to force. Falls back to a full review after a force-push/rebase or when no previous review exists. `/review full` forces a full re-review on demand."
+    description: "Commit-scoped incremental review: on a synchronize push, review only the diff of the commits added since the last completed review instead of the whole PR. Auto by default (on for synchronize, full review everywhere else); set to true/false to force. Falls back to a full review after a force-push/rebase or when no previous review exists. `/review full` forces a full re-review on demand. With fail_on set the whole PR is always reviewed."
     required: false
     default: ""
   spec_review:
-    description: "Check the diff against a specification the repository commits (OpenSpec `openspec/`, GitHub Spec Kit `specs/NNN-slug/`, Kiro `.kiro/specs/`): requirements the change falls short of, task-list entries it ticks off without doing, and behaviour no requirement covers. On by default, but gated on detection — no spec in the repo, or none matching this PR, and the lens never runs, so a repository without specs pays no extra call. Set false to disable."
+    description: "Check the diff against a specification the repository commits (OpenSpec `openspec/`, GitHub Spec Kit `specs/NNN-slug/`, Kiro `.kiro/specs/`): requirements the change falls short of, task-list entries it ticks off without doing, and behaviour no requirement covers. Also checks the change against the issues it closes or says it is part of (its own repository only, three at most): does the code give the results they expect. On by default, but gated on detection — with no matching spec and no linked issue the lens never runs, so such a PR pays no extra call. A private repository needs `issues: read` on the token for its issues. Set false to turn off both."
     required: false
     default: ""
   static_analysis:
-    description: "Run deterministic tools (ruff, bandit, mypy, gitleaks, zizmor, ast-grep, osv-scanner, and semgrep) over the changed files in a sandboxed, network-less subprocess. Linters ground the model as untrusted hints to confirm or discard; gitleaks (secrets), zizmor (workflow security), ast-grep (your rules) and osv-scanner (dependency advisories) post findings directly with no model call. Off by default; the image bundles these tools and an offline vulnerability database."
+    description: "Run deterministic tools (ruff, bandit, mypy, gitleaks, zizmor, ast-grep, osv-scanner, semgrep, and the oasdiff and buf contract checkers) over the changed files in a sandboxed, network-less subprocess. Every tool's output grounds the model as untrusted hints to confirm, contextualise or discard; set static_analysis.tool_mode in .lgtmaybe.yml to make a tool post findings directly. On by default; set to false to turn it off. The image bundles these tools and an offline vulnerability database."
     required: false
     default: ""
   auto_describe:
@@ -134,8 +150,16 @@ inputs:
     description: "Include the High Impact Areas section in the change overview: the changes a reviewer must not miss — infrastructure, security posture, production-outage risk, data migrations, backups and recovery, compatibility, observability, dependencies, cost, and compliance. Deterministic path signals ground the model and also floor the output, so a sensitive file is named even when the model says nothing about it. On by default; set to false to drop the section and its model call."
     required: false
     default: ""
+  high_impact_model:
+    description: "Model for the High Impact Areas section of the change overview. Defaults to model; point it at a stronger model to assess impact without moving the whole review to it."
+    required: false
+    default: ""
+  risk:
+    description: "Assess each PR's risk of change — low, medium, high or critical — from how many files import each changed file, the High Impact path signals, change size, and code changed without tests. Deterministic, no model call: the level and its top reason ride the review summary line, a hidden lgtmaybe-risk marker a workflow can read, the change overview, and (with pr_labels) a risk/<level> label. On by default; set to false to turn it off."
+    required: false
+    default: ""
   pr_labels:
-    description: "Attach labels derived from the review (no extra model calls): a review-effort/1-5 size estimate, possible-security-issue when a high/critical security finding posts, and consider-splitting when the diff spans many unrelated directories. Best-effort; off by default."
+    description: "Attach labels derived from the review (no extra model calls): a review-effort/1-5 size estimate, possible-security-issue when a high/critical security finding posts, consider-splitting when the diff spans many unrelated directories, and risk/<level> for the risk-of-change verdict (with risk on). Best-effort; off by default."
     required: false
     default: ""
   learn_feedback:
@@ -143,7 +167,7 @@ inputs:
     required: false
     default: ""
   fail_on:
-    description: "Merge-gate threshold (info/low/medium/high/critical). When set, after posting the review a GitHub Check Run named 'lgtmaybe' is created with conclusion failure if any finding is at or above this severity, else success — make it a required check in branch protection to block merges. Enforcement rides the Check Run, never PR approval state. Off by default (no check run)."
+    description: "Merge-gate threshold (info/low/medium/high/critical). When set, after posting the review a GitHub Check Run named 'lgtmaybe' is created with conclusion failure if any finding is at or above this severity or the review is incomplete (a model call failed or was skipped), else success — make it a required check in branch protection to block merges. Enforcement rides the Check Run, never PR approval state. When set, every review covers the whole PR, even where incremental would review only new commits. Off by default (no check run)."
     required: false
     default: ""
   profile:
@@ -181,7 +205,7 @@ inputs:
   image:
     description: "Override the container image (advanced; defaults to the released GHCR image)."
     required: false
-    default: "ghcr.io/mattjcoles/lgtmaybe:v2"
+    default: "ghcr.io/mattjcoles/lgtmaybe:v4" # x-release-please-major
   github_token:
     description: "Token used to fetch the diff and post the review. Defaults to the workflow token."
     required: false
@@ -283,6 +307,7 @@ runs:
         repositories: ${{ inputs.app_repositories }}
 
     - name: Run lgtmaybe
+      id: run-lgtmaybe
       shell: bash
       env:
         # Prefer the selected branded App identity; a skipped mint/exchange
@@ -293,6 +318,7 @@ runs:
         INPUT_PRESET: ${{ inputs.preset }}
         INPUT_FALLBACK_MODEL: ${{ inputs.fallback_model }}
         INPUT_REFLECT_MODEL: ${{ inputs.reflect_model }}
+        INPUT_HIGH_IMPACT_MODEL: ${{ inputs.high_impact_model }}
         INPUT_LANGUAGE: ${{ inputs.language }}
         INPUT_TRIAGE_MODEL: ${{ inputs.triage_model }}
         INPUT_API_KEY: ${{ inputs.api_key }}
@@ -304,6 +330,7 @@ runs:
         INPUT_TEMPERATURE: ${{ inputs.temperature }}
         INPUT_NUM_CTX: ${{ inputs.num_ctx }}
         INPUT_MAX_INPUT_TOKENS: ${{ inputs.max_input_tokens }}
+        INPUT_MAX_FILES: ${{ inputs.max_files }}
         INPUT_MAX_TOKENS: ${{ inputs.max_tokens }}
         INPUT_REASONING_EFFORT: ${{ inputs.reasoning_effort }}
         INPUT_MAX_CONCURRENCY: ${{ inputs.max_concurrency }}
@@ -311,8 +338,11 @@ runs:
         INPUT_RECURSIVE: ${{ inputs.recursive }}
         INPUT_STRUCTURED_OUTPUT: ${{ inputs.structured_output }}
         INPUT_REPAIR_UNPARSEABLE: ${{ inputs.repair_unparseable }}
+        INPUT_RETRY_RAISED_CEILING: ${{ inputs.retry_raised_ceiling }}
         INPUT_RETRY_WITHOUT_SCHEMA: ${{ inputs.retry_without_schema }}
         INPUT_MID_REVIEW_RETRIEVAL: ${{ inputs.mid_review_retrieval }}
+        INPUT_RELATED_TESTS: ${{ inputs.related_tests }}
+        INPUT_FEATURE_COMPLETENESS: ${{ inputs.feature_completeness }}
         INPUT_SYMBOL_RESOLUTION: ${{ inputs.symbol_resolution }}
         INPUT_INCREMENTAL: ${{ inputs.incremental }}
         INPUT_SPEC_REVIEW: ${{ inputs.spec_review }}
@@ -320,6 +350,7 @@ runs:
         INPUT_AUTO_DESCRIBE: ${{ inputs.auto_describe }}
         INPUT_AUTO_DIAGRAM: ${{ inputs.auto_diagram }}
         INPUT_HIGH_IMPACT: ${{ inputs.high_impact }}
+        INPUT_RISK: ${{ inputs.risk }}
         INPUT_PR_LABELS: ${{ inputs.pr_labels }}
         INPUT_LEARN_FEEDBACK: ${{ inputs.learn_feedback }}
         INPUT_FAIL_ON: ${{ inputs.fail_on }}
@@ -340,7 +371,14 @@ runs:
         # host-gateway mapping: lets api_base reach a model server on the
         # runner host (ollama / openai-compatible) at host.docker.internal,
         # which Linux Docker does not resolve without it.
+        # --cidfile: cancelling this step kills the docker client, not the
+        # container, so the stop step below finds the container by this file.
+        # RUNNER_TEMP is per runner and per job, so it cannot collide the way a
+        # run-scoped --name could across matrix jobs on one shared daemon; and
+        # docker refuses an existing cidfile, so clear a stale one first.
+        rm -f "${RUNNER_TEMP}/lgtmaybe.cid"
         docker run --rm \
+          --cidfile "${RUNNER_TEMP}/lgtmaybe.cid" \
           --add-host=host.docker.internal:host-gateway \
           --env-file "${RUNNER_TEMP}/lgtmaybe.env" \
           -v "${GITHUB_EVENT_PATH}:${GITHUB_EVENT_PATH}:ro" \
@@ -348,6 +386,37 @@ runs:
           -v "${RUNNER_TEMP}:${RUNNER_TEMP}" \
           -w "${GITHUB_WORKSPACE}" \
           "${LGTMAYBE_IMAGE}" action
+
+    # Must run before any token is revoked. A cancelled run (a newer push under
+    # `cancel-in-progress`, or `timeout-minutes`) kills the docker client but
+    # leaves the container reviewing; its signal used to arrive only at the
+    # runner's orphan cleanup, after the revoke below (and after the App-token
+    # post step / job-end expiry of the workflow token), so its wind-down posted
+    # with a dead token: a false "review failed: 401" comment. Stopping it here
+    # sends SIGTERM while the token is still valid. `python -m lgtmaybe` is the
+    # image's exec-form ENTRYPOINT, so it is PID 1 and the signal lands directly
+    # on `cli.graceful_interrupt`'s handler (no --init needed).
+    #
+    # Grace period, 60s: the wind-down skips queued model calls and reflection,
+    # lets in-flight calls finish, then posts. Posting is a few REST calls
+    # (seconds); 60s also covers a typical in-flight call. In-flight calls can
+    # run to the provider timeout (600s cloud), so no bound covers every case:
+    # past 60s docker sends SIGKILL and nothing posts, which is silence, not a
+    # false failure. 60s keeps the revoke well inside GitHub's five-minute
+    # window for always() steps of a cancelled job, and bounds how long a newer
+    # run queued behind this one in a concurrency group waits. A container
+    # that already exited (the normal path; --rm removed it) costs nothing.
+    - name: Stop the review container
+      id: stop-lgtmaybe-container
+      if: ${{ always() }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        cidfile="${RUNNER_TEMP}/lgtmaybe.cid"
+        if [ -s "$cidfile" ]; then
+          docker stop --time 60 "$(cat "$cidfile")" >/dev/null 2>&1 || true
+        fi
+        rm -f "$cidfile"
 
     - name: Revoke temporary lgtmaybe App token
       id: revoke-lgtmaybe-token

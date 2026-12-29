@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 
 import pytest
@@ -473,6 +474,13 @@ def test_unknown_field_is_rejected() -> None:
         parse_findings(_json_findings([bad]))
 
 
+def test_a_spec_finding_cannot_carry_an_issue_field() -> None:
+    """The issue is named in the prose; the schema gains no field for it."""
+    bad = dict(_VALID_FINDING, category="spec", issue=123)
+    with pytest.raises(ParseError):
+        parse_findings(_json_findings([bad]))
+
+
 def test_invalid_severity_is_rejected() -> None:
     bad = dict(_VALID_FINDING, severity="catastrophic")
     with pytest.raises(ParseError):
@@ -509,3 +517,199 @@ def test_mixed_case_severity_does_not_drop_sibling_findings() -> None:
     result = parse_findings(_json_findings([miscased, valid]))
     assert {f.path for f in result} == {"a.py", "b.py"}
     assert result[0].severity == Severity.high
+
+
+@pytest.mark.parametrize("bad", [{"severity": "warning"}, {"line": 0}, {"exploit": "rm -rf /"}])
+def test_one_invalid_finding_does_not_drop_its_siblings(bad: dict) -> None:  # type: ignore[type-arg]
+    """Each item in the envelope is validated alone; only the bad one is lost.
+
+    Validating the batch as a group meant one rejected item failed the whole
+    envelope, and the fallback walk then returned only the FIRST finding that
+    parsed as a standalone object — as a clean success, three findings silently
+    gone.
+    """
+    items = [dict(_VALID_FINDING, title=f"t{n}") for n in range(1, 5)]
+    items[1].update(bad)
+    captured: list[logging.LogRecord] = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = captured.append  # type: ignore[method-assign]
+    parse._log.addHandler(handler)
+    try:
+        result = parse_findings(json.dumps({"findings": items}))
+    finally:
+        parse._log.removeHandler(handler)
+    assert [f.title for f in result] == ["t1", "t3", "t4"]
+    assert [r.__dict__.get("rejected") for r in captured] == [1]
+
+
+def test_an_envelope_with_only_invalid_findings_is_still_a_schema_failure() -> None:
+    """Nothing valid left is the lens failing, not a clean review."""
+    bad = [dict(_VALID_FINDING, severity="warning"), dict(_VALID_FINDING, line=0)]
+    with pytest.raises(ParseError) as exc_info:
+        parse_findings(json.dumps({"findings": bad}))
+    assert exc_info.value.shape is ParseFailure.schema
+
+
+def test_self_scored_confidence_does_not_fail_the_lens() -> None:
+    """A model's own 0-100 confidence must not sink every finding in its lens.
+
+    `confidence` is the reflection auditor's 0-10 score, never the reviewer's,
+    but it sits on the schema the lens call advertises. Claude fills it in on a
+    0-100 scale, so one `85` failed the strict `le=10` check and the lens posted
+    nothing — a "no issues found" that was really a parse failure.
+    """
+    scored = dict(_VALID_FINDING, path="a.py", confidence=85)
+    valid = dict(_VALID_FINDING, path="b.py")
+    result = parse_findings(json.dumps({"findings": [scored, valid]}))
+    assert {f.path for f in result} == {"a.py", "b.py"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("confidence", 9), ("anchored", False), ("broad", True)]
+)
+def test_engine_owned_fields_are_ignored_from_the_model(field: str, value: object) -> None:
+    """The engine derives these; whatever the reviewing model wrote is discarded."""
+    result = parse_findings(json.dumps({"findings": [dict(_VALID_FINDING, **{field: value})]}))
+    assert getattr(result[0], field) == ReviewFinding.model_fields[field].default
+
+
+def test_truncation_recovery_ignores_engine_owned_fields() -> None:
+    """Salvaged findings from a cut-off answer get the same treatment."""
+    done = json.dumps(dict(_VALID_FINDING, confidence=85))
+    raw = '{"findings": [' + done + ', {"path": "b.py", "line": 2'
+    with pytest.raises(ParseError) as exc:
+        parse_findings(raw)
+    assert [f.confidence for f in exc.value.recovered] == [None]
+
+
+def test_model_supplied_category_is_preserved() -> None:
+    """`category` is the model's per-finding attribution, not engine-owned."""
+    result = parse_findings(json.dumps({"findings": [dict(_VALID_FINDING, category="style")]}))
+    assert result[0].category == "style"
+
+
+# ---------------------------------------------------------------------------
+# parse_withdrawals: a retrieval re-run's take-backs
+# ---------------------------------------------------------------------------
+
+
+class TestRerunWithdrawalEntries:
+    """A retrieval re-run may answer `withdraw` beside `findings`. Read leniently
+    (fences, prose), validated item by item, so one bad entry never takes its
+    valid siblings down, and a malformed value degrades to "no withdrawal"."""
+
+    @staticmethod
+    def _withdrawals(raw: str) -> list[int]:
+        from lgtmaybe.engine.parse import parse_rerun
+
+        return [w.index for w in parse_rerun(raw)[1]]
+
+    def test_valid_withdrawals_parse_and_reasons_are_trimmed(self) -> None:
+        from lgtmaybe.engine.parse import parse_rerun
+
+        raw = json.dumps(
+            {"findings": [], "withdraw": [{"index": 1, "reason": " the helper guards it "}]}
+        )
+
+        [only] = parse_rerun(raw)[1]
+
+        assert only.index == 1
+        assert only.reason == "the helper guards it"
+
+    def test_no_withdraw_key_is_no_withdrawal(self) -> None:
+        assert self._withdrawals(json.dumps({"findings": [_VALID_FINDING]})) == []
+
+    def test_a_bad_entry_is_dropped_and_its_siblings_kept(self) -> None:
+        raw = json.dumps(
+            {
+                "findings": [],
+                "withdraw": [
+                    {"index": -1, "reason": "negative"},
+                    {"index": "0", "reason": "a string index"},
+                    {"index": 0, "reason": ""},
+                    {"index": 0},
+                    {"index": 0, "reason": "ok", "extra": "drifted field"},
+                    "withdraw 0",
+                    {"index": 2, "reason": "the fetched code proves it wrong"},
+                ],
+            }
+        )
+
+        assert self._withdrawals(raw) == [2]
+
+    def test_a_non_list_value_is_no_withdrawal(self) -> None:
+        assert self._withdrawals('{"findings": [], "withdraw": "all of them"}') == []
+
+    def test_fenced_and_prose_wrapped_answers_still_parse(self) -> None:
+        body = json.dumps({"findings": [], "withdraw": [{"index": 0, "reason": "guarded"}]})
+        raw = f"Here you go:\n```json\n{body}\n```\nDone [1]."
+
+        assert self._withdrawals(raw) == [0]
+
+    def test_parse_findings_ignores_the_withdraw_key(self) -> None:
+        raw = json.dumps(
+            {"findings": [_VALID_FINDING], "withdraw": [{"index": 0, "reason": "guarded"}]}
+        )
+
+        assert [f.title for f in parse_findings(raw)] == ["null deref"]
+
+
+class TestParseRerun:
+    """Findings and withdrawals come from ONE envelope: the one the findings
+    were read from. A stray example object must never supply withdrawals."""
+
+    def test_both_come_from_the_same_envelope(self) -> None:
+        from lgtmaybe.engine.parse import parse_rerun
+
+        raw = json.dumps(
+            {"findings": [_VALID_FINDING], "withdraw": [{"index": 1, "reason": "guarded"}]}
+        )
+
+        findings, withdrawals = parse_rerun(raw)
+
+        assert [f.title for f in findings] == ["null deref"]
+        assert [w.index for w in withdrawals] == [1]
+
+    def test_an_example_withdraw_object_before_the_envelope_is_ignored(self) -> None:
+        from lgtmaybe.engine.parse import parse_rerun
+
+        raw = 'Example: {"withdraw": [{"index": 0, "reason": "example"}]}\n' + json.dumps(
+            {"findings": [_VALID_FINDING], "withdraw": []}
+        )
+
+        findings, withdrawals = parse_rerun(raw)
+
+        assert [f.title for f in findings] == ["null deref"]
+        assert withdrawals == []
+
+    def test_two_envelopes_are_ambiguous_so_nothing_is_withdrawn(self) -> None:
+        """Which envelope is the answer cannot be told for sure, and a wrong
+        guess deletes a real finding, so withdrawals are dropped."""
+        from lgtmaybe.engine.parse import parse_rerun
+
+        example = json.dumps({"findings": [], "withdraw": [{"index": 0, "reason": "example"}]})
+        real = json.dumps({"findings": [], "withdraw": []})
+
+        _findings, withdrawals = parse_rerun(f"Like this: {example}\nAnswer: {real}")
+
+        assert withdrawals == []
+
+    def test_a_bare_array_answer_carries_no_withdrawals(self) -> None:
+        from lgtmaybe.engine.parse import parse_rerun
+
+        findings, withdrawals = parse_rerun(json.dumps([_VALID_FINDING]))
+
+        assert len(findings) == 1 and withdrawals == []
+
+    def test_unparseable_still_raises(self) -> None:
+        from lgtmaybe.engine.parse import parse_rerun
+
+        with pytest.raises(ParseError):
+            parse_rerun('prose {"withdraw": [{"index": 0, "reason": "x"}]}')
+
+
+def test_relative_import_anchor_keeps_export_alias() -> None:
+    anchor = "const { total: sum } = require('./cart.cjs');"
+    finding = dict(_VALID_FINDING, path="cart.test.cjs", anchor=anchor)
+    result = parse_findings(json.dumps({"findings": [finding]}))
+    assert result[0].anchor == anchor

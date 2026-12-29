@@ -251,6 +251,7 @@ def test_no_structured_output_omits_response_format(
     )
 
     assert result.exit_code == 0, result.output
+    assert captured_completion
     assert all("response_format" not in call for call in captured_completion)
 
 
@@ -355,14 +356,39 @@ def test_reasoning_effort_flag_reaches_litellm(captured_completion: list[dict[st
     assert captured_completion[0].get("reasoning_effort") == "low"
 
 
+def test_max_reasoning_effort_reaches_an_openai_compatible_endpoint(
+    captured_completion: list[dict[str, Any]],
+) -> None:
+    """`max` is sent as written: a model that takes it may refuse `xhigh`."""
+    result = CliRunner().invoke(
+        main,
+        [
+            "review",
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "vendor/m",
+            "--api-base",
+            "http://localhost:8000/v1",
+            "--no-reflect",
+            "--reasoning-effort",
+            "max",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured_completion[0].get("reasoning_effort") == "max"
+
+
 def test_reasoning_effort_reaches_openrouter_as_its_native_field(
     captured_completion: list[dict[str, Any]],
 ) -> None:
-    """On openrouter, litellm forwards `reasoning_effort` only for models its
-    capability map flags reasoning-capable — the newest models are not in it, so
-    the budget was silently discarded on exactly the models it was set for. It
-    goes out as OpenRouter's own top-level `reasoning` object instead, and never
-    alongside the flat param (OpenRouter 400s on both together)."""
+    """End to end, on whichever litellm is installed: the budget reaches
+    openrouter exactly once. Before 1.105 litellm forwarded `reasoning_effort`
+    only for models its map flags reasoning-capable, so it goes out as
+    OpenRouter's own `reasoning` object; from 1.105 litellm forwards the flat
+    param itself. Never both (OpenRouter 400s on both together). Each branch is
+    pinned in `tests/providers/test_factory.py::TestOpenRouterReasoning`."""
     result = CliRunner().invoke(
         main,
         [
@@ -380,8 +406,10 @@ def test_reasoning_effort_reaches_openrouter_as_its_native_field(
     )
 
     assert result.exit_code == 0, result.output
-    assert captured_completion[0].get("extra_body") == {"reasoning": {"effort": "low"}}
-    assert "reasoning_effort" not in captured_completion[0]
+    sent = captured_completion[0]
+    native = (sent.get("extra_body") or {}).get("reasoning")
+    flat = sent.get("reasoning_effort")
+    assert (native, flat) in [({"effort": "low"}, None), (None, "low")], sent
 
 
 def test_reasoning_effort_is_absent_by_default(captured_completion: list[dict[str, Any]]) -> None:

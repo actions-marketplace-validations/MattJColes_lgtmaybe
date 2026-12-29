@@ -1,10 +1,10 @@
 """Severity ceilings for the advisory lenses.
 
-The prompt already grades these lenses itself — complexity and ponytail `info`
-to `medium`, documentation `info` to `low`, tests `low`/`medium` — but a graded
-instruction is a request, not a constraint, and benchmark runs across a dozen
-models are full of style commentary arriving at `high`, occasionally
-`critical`.
+The prompt already grades these lenses itself — complexity, ponytail and
+architecture `info` to `medium`, documentation `info` to `low`, tests
+`low`/`medium` — but a graded instruction is a request, not a constraint, and
+benchmark runs across a dozen models are full of style commentary arriving at
+`high`, occasionally `critical`.
 
 An over-graded nit costs twice. It sits above a real bug wherever findings are
 ordered by severity — the summary, the per-lens bound that drops the least
@@ -17,7 +17,7 @@ Clamping is deliberately not dropping: every finding is still posted, so recall
 is untouched by construction. Only the claim about how much it matters changes,
 back to the range the prompt asked for.
 
-The lenses graded by impact — security, correctness, performance, intent, spec,
+The lenses graded by impact — security, correctness, performance, intent, committed spec,
 deprecation — are not capped. A bug is as severe as it is, and capping those
 would hide exactly what the reviewer exists to find.
 """
@@ -39,16 +39,26 @@ _log = get_logger(__name__)
 CATEGORY_SEVERITY_CEILING: dict[str, Severity] = {
     ReviewCategory.complexity: Severity.medium,
     ReviewCategory.ponytail: Severity.medium,
+    ReviewCategory.architecture: Severity.medium,
     ReviewCategory.documentation: Severity.medium,
     ReviewCategory.tests: Severity.medium,
+    # A missing entry in another file is a gap to fill, never an outage the PR
+    # causes on its own: conservative by design (add-completeness-lens D8).
+    ReviewCategory.feature_completeness: Severity.medium,
 }
 
 
-def clamp_to_category_ceiling(findings: list[ReviewFinding]) -> list[ReviewFinding]:
+def clamp_to_category_ceiling(
+    findings: list[ReviewFinding], *, issues_only: bool = False
+) -> list[ReviewFinding]:
     """Lower any advisory finding graded above its category's ceiling."""
     out: list[ReviewFinding] = []
     for finding in findings:
-        ceiling = CATEGORY_SEVERITY_CEILING.get(finding.category or "")
+        ceiling = (
+            Severity.medium
+            if issues_only
+            else CATEGORY_SEVERITY_CEILING.get(finding.category or "")
+        )
         if ceiling is None or finding.severity.rank <= ceiling.rank:
             out.append(finding)
             continue

@@ -1,4 +1,4 @@
-# ast-grep anchors for provider-gateway — see "Living specs" in CLAUDE.md.
+# ast-grep anchors for provider-gateway — see "Living specs" in AGENTS.md.
 
 provider.factory:
   rule:
@@ -11,6 +11,12 @@ provider.credentials:
     kind: function_definition
     has: { field: name, regex: '^resolve_credentials$' }
   files: [src/lgtmaybe/providers/**/*.py]
+
+provider.subscription-sign-in:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^forbid_interactive_login$' }
+  files: [src/lgtmaybe/providers/chatgpt.py]
 
 provider.reasoning-accounting:
   rule:
@@ -40,24 +46,6 @@ provider.backoff:
     has: { field: name, regex: '^_retry_wait$' }
   files: [src/lgtmaybe/providers/**/*.py]
 
-provider.param-drop:
-  rule:
-    kind: function_definition
-    has: { field: name, regex: '^_drop_rejected_param$' }
-  files: [src/lgtmaybe/providers/**/*.py]
-
-provider.schema-route:
-  rule:
-    kind: function_definition
-    has: { field: name, regex: '^_honour_route_schema_support$' }
-  files: [src/lgtmaybe/providers/**/*.py]
-
-provider.thinking-sampling:
-  rule:
-    kind: function_definition
-    has: { field: name, regex: '^_withhold_temperature_under_thinking$' }
-  files: [src/lgtmaybe/providers/**/*.py]
-
 provider.input-budget:
   rule:
     kind: function_definition
@@ -66,18 +54,6 @@ provider.input-budget:
       kind: class_definition
       has: { field: name, regex: '^LiteLLMProvider$' }
       stopBy: end
-  files: [src/lgtmaybe/providers/**/*.py]
-
-provider.schema-subset:
-  rule:
-    kind: function_definition
-    has: { field: name, regex: '^_bedrock_wire_response_format$' }
-  files: [src/lgtmaybe/providers/**/*.py]
-
-provider.param-support:
-  rule:
-    kind: function_definition
-    has: { field: name, regex: '^dropped_params$' }
   files: [src/lgtmaybe/providers/**/*.py]
 
 provider.truncation:

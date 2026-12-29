@@ -8,11 +8,13 @@ a slash command. The PR URL for a review is derived from the event payload.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+import lgtmaybe.review as review_module
 from lgtmaybe.cli import RuntimeOptions, execute_comment, main, pr_url_from_event
 from lgtmaybe.core.models import Provider, ReviewConfig
 from tests.fakes import FakeEngine, FakeGitHub, FakeProvider
@@ -95,7 +97,7 @@ class TestActionRouting:
 
         called: list[bool] = []
         monkeypatch.setattr(
-            cli_module,
+            review_module,
             "run_diagram",
             lambda github, provider, cfg, ctx=None, completed_sha=None: called.append(True),
         )
@@ -127,6 +129,132 @@ class TestActionRouting:
     def test_auto_diagram_posts_on_synchronize(self, tmp_path, monkeypatch):
         called = self._run_diagram_gate(tmp_path, monkeypatch, action="synchronize", auto="true")
         assert called == [True]
+
+    def test_auto_diagram_posts_on_gitea_synchronized(self, tmp_path, monkeypatch):
+        """Gitea Actions reports a push to the PR as ``synchronized``; the
+        overview must refresh on it exactly as on GitHub's ``synchronize``."""
+        called = self._run_diagram_gate(tmp_path, monkeypatch, action="synchronized", auto="true")
+        assert called == [True]
+
+    def test_auto_diagram_off_holds_on_gitea_synchronized(self, tmp_path, monkeypatch):
+        called = self._run_diagram_gate(tmp_path, monkeypatch, action="synchronized", auto="false")
+        assert called == []
+
+    def _run_edited(self, tmp_path, monkeypatch, *, changes: dict) -> tuple:
+        """Run the action for an ``edited`` event; return (result, github, diagrams, cfgs)."""
+        import lgtmaybe.cli as cli_module
+
+        github = FakeGitHub()
+        engine = FakeEngine(FakeProvider())
+        cfgs: list = []
+
+        def build(cfg, runtime):
+            cfgs.append(cfg)
+            return github, engine, FakeProvider()
+
+        monkeypatch.setattr(cli_module, "build_review_context", build)
+        diagrams: list[bool] = []
+        monkeypatch.setattr(
+            review_module,
+            "run_diagram",
+            lambda github, provider, cfg, ctx=None, completed_sha=None: diagrams.append(True),
+        )
+        event = _write_event(
+            tmp_path,
+            {
+                "action": "edited",
+                "changes": changes,
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {"number": 3},
+            },
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+        result = CliRunner().invoke(main, ["action"])
+        return result, github, diagrams, cfgs
+
+    def test_a_retargeted_pr_gets_a_full_review_and_a_fresh_overview(self, tmp_path, monkeypatch):
+        """When the PR below a stacked PR merges, GitHub retargets the one above:
+        an ``edited`` event with ``changes.base``. Its diff changed but its head
+        did not, so it is reviewed in full (an incremental run would see the same
+        head and do nothing)."""
+        result, github, diagrams, cfgs = self._run_edited(
+            tmp_path, monkeypatch, changes={"base": {"ref": {"from": "feature-a"}}}
+        )
+
+        assert result.exit_code == 0, result.output
+        assert len(github.posted) == 1
+        assert diagrams == [True]
+        assert cfgs[0].incremental is False
+
+    def test_a_retarget_is_reviewed_in_full_even_with_incremental_on(self, tmp_path, monkeypatch):
+        """`incremental: true` keeps a same-head run a no-op, and a retarget is a
+        same-head run with a new diff: it must still be reviewed in full."""
+        monkeypatch.setenv("INPUT_INCREMENTAL", "true")
+        result, github, _diagrams, cfgs = self._run_edited(
+            tmp_path, monkeypatch, changes={"base": {"ref": {"from": "feature-a"}}}
+        )
+
+        assert result.exit_code == 0, result.output
+        assert cfgs[0].incremental is False
+        assert len(github.posted) == 1
+
+    @pytest.mark.parametrize("changes", [{"title": {"from": "old"}}, {"body": {"from": "x"}}, {}])
+    def test_an_edit_that_leaves_the_base_alone_reviews_nothing(
+        self, tmp_path, monkeypatch, changes
+    ):
+        """A title or description edit changes no code: no review, no model call."""
+        result, github, diagrams, cfgs = self._run_edited(tmp_path, monkeypatch, changes=changes)
+
+        assert result.exit_code == 0, result.output
+        assert github.posted == []
+        assert diagrams == []
+        assert cfgs == []
+        assert "base branch did not change" in result.output
+
+    @pytest.mark.parametrize(
+        ("action", "expected"),
+        [("synchronize", True), ("synchronized", True), ("opened", False)],
+    )
+    def test_auto_incremental_resolves_from_the_event_action(
+        self, tmp_path, monkeypatch, action, expected
+    ):
+        """incremental=None (auto) turns on for a push on either forge's
+        spelling, and stays off for an open."""
+        import lgtmaybe.cli as cli_module
+
+        github = FakeGitHub()
+        seen: list[bool | None] = []
+
+        def _build(cfg, runtime):
+            seen.append(cfg.incremental)
+            return github, FakeEngine(FakeProvider()), FakeProvider()
+
+        monkeypatch.setattr(cli_module, "build_review_context", _build)
+        monkeypatch.setattr(
+            review_module,
+            "run_diagram",
+            lambda github, provider, cfg, ctx=None, completed_sha=None: None,
+        )
+        event = _write_event(
+            tmp_path,
+            {
+                "action": action,
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {"number": 3},
+            },
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+
+        result = CliRunner().invoke(main, ["action"])
+
+        assert result.exit_code == 0, result.output
+        assert seen == [expected]
 
     def test_auto_diagram_on_by_default(self, tmp_path, monkeypatch):
         called = self._run_diagram_gate(tmp_path, monkeypatch, action="opened", auto="")
@@ -237,9 +365,9 @@ class TestActionRouting:
                 super().__init__()
                 self.writes: list[str] = []
 
-            def post_review(self, findings, summary, diff=None):
+            def post_review(self, submission):
                 self.writes.append("review")
-                super().post_review(findings, summary, diff)
+                super().post_review(submission)
 
             def post_describe_comment(self, body: str) -> None:
                 self.writes.append("describe")
@@ -293,7 +421,7 @@ class TestActionRouting:
         event = _write_event(
             tmp_path,
             {
-                "comment": {"body": "/review"},
+                "comment": {"body": "/review", "user": {"login": "maintainer"}},
                 "issue": {"number": 9, "pull_request": {"url": "x"}},
                 "repository": {"full_name": "org/repo"},
             },
@@ -364,8 +492,8 @@ class TestActionRouting:
         import lgtmaybe.cli as cli_module
 
         def fake_build(cfg, runtime):
-            captured["timeout"] = cfg.timeout
-            captured["temperature"] = cfg.temperature
+            captured["timeout"] = cfg.request.timeout
+            captured["temperature"] = cfg.request.temperature
             return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
 
         monkeypatch.setattr(cli_module, "build_review_context", fake_build)
@@ -400,7 +528,7 @@ class TestActionRouting:
         import lgtmaybe.cli as cli_module
 
         def fake_build(cfg, runtime):
-            captured["max_tokens"] = cfg.max_tokens
+            captured["max_tokens"] = cfg.request.max_tokens
             return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
 
         monkeypatch.setattr(cli_module, "build_review_context", fake_build)
@@ -432,7 +560,7 @@ class TestActionRouting:
         import lgtmaybe.cli as cli_module
 
         def fake_build(cfg, runtime):
-            captured["reasoning_effort"] = cfg.reasoning_effort
+            captured["reasoning_effort"] = cfg.request.reasoning_effort
             return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
 
         monkeypatch.setattr(cli_module, "build_review_context", fake_build)
@@ -467,7 +595,7 @@ class TestActionRouting:
         import lgtmaybe.cli as cli_module
 
         def fake_build(cfg, runtime):
-            captured["reasoning_effort"] = cfg.reasoning_effort
+            captured["reasoning_effort"] = cfg.request.reasoning_effort
             return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
 
         monkeypatch.setattr(cli_module, "build_review_context", fake_build)
@@ -501,7 +629,7 @@ class TestActionRouting:
         import lgtmaybe.cli as cli_module
 
         def fake_build(cfg, runtime):
-            captured["max_tokens"] = cfg.max_tokens
+            captured["max_tokens"] = cfg.request.max_tokens
             return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
 
         monkeypatch.setattr(cli_module, "build_review_context", fake_build)
@@ -548,6 +676,33 @@ class TestActionRouting:
         assert result.exit_code == 0, result.output
         assert captured == {"reflect_model": "bigger-judge"}
 
+    def test_high_impact_model_input_reaches_config(self, tmp_path, monkeypatch):
+        """INPUT_HIGH_IMPACT_MODEL selects the High Impact Areas model from the Action."""
+        captured: dict[str, object] = {}
+
+        import lgtmaybe.cli as cli_module
+
+        def fake_build(cfg, runtime):
+            captured["high_impact_model"] = cfg.high_impact_model
+            return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
+
+        monkeypatch.setattr(cli_module, "build_review_context", fake_build)
+
+        event = _write_event(
+            tmp_path,
+            {"repository": {"full_name": "org/repo"}, "pull_request": {"number": 1}},
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+        monkeypatch.setenv("INPUT_HIGH_IMPACT_MODEL", "bigger-reasoner")
+
+        result = CliRunner().invoke(main, ["action"])
+
+        assert result.exit_code == 0, result.output
+        assert captured == {"high_impact_model": "bigger-reasoner"}
+
     def test_fail_on_input_reaches_config(self, tmp_path, monkeypatch):
         """INPUT_FAIL_ON sets the merge-gate threshold from the Action."""
         captured: dict[str, object] = {}
@@ -576,14 +731,16 @@ class TestActionRouting:
         assert captured == {"fail_on": "high"}
 
     def test_num_ctx_and_max_input_tokens_inputs_reach_config(self, tmp_path, monkeypatch):
-        """INPUT_NUM_CTX / INPUT_MAX_INPUT_TOKENS tune a big-diff run from the Action."""
+        """INPUT_NUM_CTX / INPUT_MAX_INPUT_TOKENS / INPUT_MAX_FILES tune a big-diff
+        run from the Action (max_files: issue #870, set by hand on Gitea)."""
         captured: dict[str, object] = {}
 
         import lgtmaybe.cli as cli_module
 
         def fake_build(cfg, runtime):
-            captured["num_ctx"] = cfg.num_ctx
-            captured["max_input_tokens"] = cfg.max_input_tokens
+            captured["num_ctx"] = cfg.request.num_ctx
+            captured["max_input_tokens"] = cfg.batching.max_input_tokens
+            captured["max_files"] = cfg.batching.max_files
             return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
 
         monkeypatch.setattr(cli_module, "build_review_context", fake_build)
@@ -598,11 +755,12 @@ class TestActionRouting:
         monkeypatch.setenv("INPUT_MODEL", "llama3")
         monkeypatch.setenv("INPUT_NUM_CTX", "32768")
         monkeypatch.setenv("INPUT_MAX_INPUT_TOKENS", "250000")
+        monkeypatch.setenv("INPUT_MAX_FILES", "200")
 
         result = CliRunner().invoke(main, ["action"])
 
         assert result.exit_code == 0, result.output
-        assert captured == {"num_ctx": 32768, "max_input_tokens": 250000}
+        assert captured == {"num_ctx": 32768, "max_input_tokens": 250000, "max_files": 200}
 
     def test_config_path_input_selects_the_repo_config(self, tmp_path, monkeypatch):
         """INPUT_CONFIG_PATH points the run at a custom repo config file."""
@@ -662,10 +820,58 @@ class TestActionRouting:
         monkeypatch.setenv("INPUT_CONFIG_PATH", "")
         assert action_inputs()["config_path"] is None
 
+    @pytest.mark.parametrize("name", ["min_severity", "include_paths"])
+    def test_config_file_only_input_fails_loudly(self, tmp_path, monkeypatch, name):
+        """Issue #870: a hand-written Gitea workflow set an INPUT_* var lgtmaybe
+        does not read, and the review ran with the default. A config-file-only
+        option set as an INPUT_* var must fail before any model call, naming
+        where the option does live."""
+        import lgtmaybe.cli as cli_module
+
+        def fake_build(cfg, runtime):
+            raise AssertionError("review must not start")
+
+        monkeypatch.setattr(cli_module, "build_review_context", fake_build)
+        event = _write_event(
+            tmp_path,
+            {"repository": {"full_name": "org/repo"}, "pull_request": {"number": 1}},
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+        monkeypatch.setenv(f"INPUT_{name.upper()}", "200")
+
+        result = CliRunner().invoke(main, ["action"])
+
+        assert result.exit_code != 0
+        assert f"INPUT_{name.upper()}" in result.output
+        assert ".lgtmaybe.yml" in result.output
+
+    def test_empty_config_file_only_input_is_unset_not_misplaced(self, monkeypatch):
+        """An empty INPUT_* is how an unset optional input arrives, so it must
+        not trip the misplaced-input guard."""
+        from lgtmaybe.cli import action_inputs
+
+        monkeypatch.setenv("INPUT_MIN_SEVERITY", "")
+        assert "min_severity" not in action_inputs()
+
+    def test_several_misplaced_inputs_are_named_in_one_plural_message(self, monkeypatch):
+        """Two misplaced INPUT_* vars read as a plural, not 'X, Y is not an action input'."""
+        import click
+
+        from lgtmaybe.cli import action_inputs
+
+        monkeypatch.setenv("INPUT_MIN_SEVERITY", "high")
+        monkeypatch.setenv("INPUT_INCLUDE_PATHS", "src/**")
+        with pytest.raises(click.ClickException) as exc:
+            action_inputs()
+        assert "INPUT_INCLUDE_PATHS, INPUT_MIN_SEVERITY are not action inputs" in str(exc.value)
+
     def test_action_inputs_are_derived_from_review_config(self):
         """`action_inputs()` reads a written-out name list, not ReviewConfig's fields.
 
-        Deriving the names from ``ReviewConfig.model_fields`` would silently
+        Deriving the names from ``ReviewConfig.flat_fields()`` would silently
         accept INPUT_* vars `action.yml` never declares — so a config field with
         no matching action input must stay unreadable from the environment.
         """
@@ -673,7 +879,7 @@ class TestActionRouting:
         from lgtmaybe.core.models import ReviewConfig
 
         assert set(action_inputs()) == (
-            set(ReviewConfig.model_fields) - _ACTION_CONFIG_EXCLUSIONS | _RUNTIME_INPUTS
+            set(ReviewConfig.flat_fields()) - _ACTION_CONFIG_EXCLUSIONS | _RUNTIME_INPUTS
         )
 
     def test_structured_output_input_is_read(self, monkeypatch):
@@ -719,6 +925,36 @@ class TestActionRouting:
         assert result.exit_code == 0, result.output
         assert captured == {"static_analysis": True, "profile": True}
 
+    @pytest.mark.parametrize(("value", "expected"), [(None, True), ("false", False), ("on", True)])
+    def test_risk_input_reaches_the_nested_config(self, tmp_path, monkeypatch, value, expected):
+        """INPUT_RISK flips risk.enabled; an empty input keeps the default (on)."""
+        captured: dict[str, object] = {}
+
+        import lgtmaybe.cli as cli_module
+
+        def fake_build(cfg, runtime):
+            captured["risk"] = cfg.risk.enabled
+            return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
+
+        monkeypatch.setattr(cli_module, "build_review_context", fake_build)
+        event = _write_event(
+            tmp_path,
+            {"repository": {"full_name": "org/repo"}, "pull_request": {"number": 1}},
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+        if value is None:
+            monkeypatch.delenv("INPUT_RISK", raising=False)
+        else:
+            monkeypatch.setenv("INPUT_RISK", value)
+
+        result = CliRunner().invoke(main, ["action"])
+
+        assert result.exit_code == 0, result.output
+        assert captured == {"risk": expected}
+
     def test_parse_bool_helper_matches_pydantic_spellings(self):
         from lgtmaybe.cli.commands import _parse_bool
 
@@ -759,3 +995,203 @@ class TestActionRouting:
             "api_base": "https://my-resource.openai.azure.com",
             "api_key": "azure-secret",
         }
+
+
+_FOREIGN_OVERVIEW = "## Walkthrough\n\n```mermaid\nflowchart LR\n  a --> b\n```\n"
+
+
+class TestExistingOverview:
+    """The automatic overview stands back when the PR already diagrams the change.
+
+    The author's description or another tool's walkthrough already carrying a
+    diagram makes ours a duplicate. The review still runs and says why the
+    overview is missing; ``/diagram`` still posts one on request.
+    """
+
+    def _run_opened(self, tmp_path, monkeypatch, github: FakeGitHub) -> None:
+        import lgtmaybe.cli as cli_module
+
+        provider = FakeProvider()
+        monkeypatch.setattr(
+            cli_module,
+            "build_review_context",
+            lambda cfg, runtime: (github, FakeEngine(provider), provider),
+        )
+        event = _write_event(
+            tmp_path,
+            {
+                "action": "opened",
+                "repository": {"full_name": "org/repo"},
+                "pull_request": {"number": 3},
+            },
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+
+        result = CliRunner().invoke(main, ["action"])
+        assert result.exit_code == 0, result.output
+        assert len(github.posted) == 1
+
+    def test_a_diagram_in_the_pr_description_skips_the_overview(self, tmp_path, monkeypatch):
+        from tests.fakes.github import _DEFAULT_CTX
+
+        github = FakeGitHub(_DEFAULT_CTX.model_copy(update={"description": _FOREIGN_OVERVIEW}))
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert github.diagrams == []
+        summary = github.posted[0][1]
+        assert "the PR description" in summary
+        assert "/diagram" in summary
+
+    def test_another_tools_diagram_comment_skips_the_overview(self, tmp_path, monkeypatch):
+        github = FakeGitHub()
+        github.conversation = [("coderabbitai[bot]", _FOREIGN_OVERVIEW)]
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert github.diagrams == []
+        assert "`coderabbitai[bot]`" in github.posted[0][1]
+
+    def test_our_own_earlier_overview_keeps_refreshing(self, tmp_path, monkeypatch):
+        github = FakeGitHub()
+        ours = f"{_FOREIGN_OVERVIEW}\n<!-- lgtmaybe-diagram:ollama/llama3 -->"
+        github.conversation = [
+            ("coderabbitai[bot]", _FOREIGN_OVERVIEW),
+            ("github-actions[bot]", ours),
+        ]
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert len(github.diagrams) == 1
+
+    def test_a_pr_without_a_diagram_still_gets_the_overview(self, tmp_path, monkeypatch):
+        github = FakeGitHub()
+        github.conversation = [("alice", "Looks good, one question below.")]
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert len(github.diagrams) == 1
+        assert "/diagram" not in github.posted[0][1]
+
+    def test_a_failed_comment_scan_still_posts_the_overview(self, tmp_path, monkeypatch):
+        """The scan only ever removes a duplicate — it never costs the overview."""
+
+        class _BrokenListing(FakeGitHub):
+            def list_conversation_comments(self) -> list[tuple[str, str]]:
+                raise RuntimeError("comments API down")
+
+        github = _BrokenListing()
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert len(github.diagrams) == 1
+
+    def test_a_failed_context_prefetch_still_runs_the_check(self, tmp_path, monkeypatch):
+        """run_review refetches the context itself, and the check runs on that one."""
+
+        class _FlakyPrefetch(FakeGitHub):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fetches = 0
+
+            def get_pr_context(self):
+                self.fetches += 1
+                if self.fetches == 1:
+                    raise RuntimeError("transient API error")
+                return super().get_pr_context()
+
+        github = _FlakyPrefetch()
+        github.conversation = [("coderabbitai[bot]", _FOREIGN_OVERVIEW)]
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert github.fetches == 2
+        assert github.diagrams == []
+        assert "/diagram" in github.posted[0][1]
+
+    def test_a_gateway_without_comment_listing_still_checks_the_description(
+        self, tmp_path, monkeypatch
+    ):
+        from tests.fakes.github import _DEFAULT_CTX
+
+        class _NoListing(FakeGitHub):
+            list_conversation_comments = None
+
+        github = _NoListing(_DEFAULT_CTX.model_copy(update={"description": _FOREIGN_OVERVIEW}))
+
+        self._run_opened(tmp_path, monkeypatch, github)
+
+        assert github.diagrams == []
+
+    def test_the_slash_command_still_posts_over_an_existing_overview(self):
+        from lgtmaybe.cli.slash import dispatch, parse_command
+
+        github = FakeGitHub()
+        github.conversation = [("coderabbitai[bot]", _FOREIGN_OVERVIEW)]
+        provider = FakeProvider()
+
+        dispatch(
+            parse_command("/diagram"),
+            github=github,
+            engine=FakeEngine(provider),
+            provider=provider,
+            cfg=ReviewConfig(provider=Provider.ollama, model="llama3"),
+        )
+
+        assert len(github.diagrams) == 1
+
+
+class TestFederation:
+    """A runner's OIDC ID token is federated before any provider is built."""
+
+    def _invoke(self, tmp_path, monkeypatch, federate):
+        import lgtmaybe.cli as cli_module
+        from lgtmaybe.providers import federation
+
+        seen: dict[str, str | None] = {}
+
+        def build(cfg, runtime):
+            seen["AWS_ROLE_ARN"] = os.environ.get("AWS_ROLE_ARN")
+            return FakeGitHub(), FakeEngine(FakeProvider()), FakeProvider()
+
+        monkeypatch.setattr(cli_module, "build_review_context", build)
+        monkeypatch.setattr(federation, "federate_ci_credentials", federate)
+        # setenv first so teardown removes whatever the run exports.
+        monkeypatch.setenv("AWS_ROLE_ARN", "")
+        monkeypatch.delenv("AWS_ROLE_ARN")
+        event = _write_event(
+            tmp_path, {"repository": {"full_name": "org/repo"}, "pull_request": {"number": 3}}
+        )
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+        monkeypatch.setenv("INPUT_PROVIDER", "ollama")
+        monkeypatch.setenv("INPUT_MODEL", "llama3")
+        return CliRunner().invoke(main, ["action"]), seen
+
+    def test_federated_variables_are_set_before_the_provider_is_built(self, tmp_path, monkeypatch):
+        calls: list[object] = []
+
+        def federate(env, **_kwargs):
+            calls.append(env)
+            return {"AWS_ROLE_ARN": "arn:aws:iam::1:role/r"}
+
+        result, seen = self._invoke(tmp_path, monkeypatch, federate)
+
+        assert result.exit_code == 0, result.output
+        assert calls == [os.environ]
+        assert seen["AWS_ROLE_ARN"] == "arn:aws:iam::1:role/r"
+
+    def test_a_federation_failure_fails_the_run_before_any_build(self, tmp_path, monkeypatch):
+        from lgtmaybe.providers.federation import FederationError
+
+        def federate(env, **_kwargs):
+            raise FederationError("add `enable-openid-connect: true` to the job")
+
+        result, seen = self._invoke(tmp_path, monkeypatch, federate)
+
+        assert result.exit_code != 0
+        assert "enable-openid-connect: true" in result.output
+        assert seen == {}

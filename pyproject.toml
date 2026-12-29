@@ -1,6 +1,6 @@
 [project]
 name = "lgtmaybe"
-version = "2.7.0"
+version = "4.13.2"
 description = "Provider-agnostic PR reviewer — seven hosted providers, ollama, and any OpenAI-compatible endpoint, one flag, no keys in secrets for cloud."
 readme = "README.md"
 license = { text = "MIT" }
@@ -10,14 +10,35 @@ dependencies = [
     "ast-grep-cli>=0.44.0",
     "click>=8.4.1",
     "httpx>=0.28.1",
-    # litellm 1.92.0 ships only cp311–cp313 compiled wheels; its sdist needs
-    # pyo3 0.23 (max Python 3.13), so 3.14 installs fail. Cap it there until
-    # upstream publishes cp314 wheels or a pyo3 with 3.14 support.
-    "litellm>=1.87.1; python_version < '3.14'",
-    "litellm>=1.87.1,<1.99; python_version >= '3.14'",
+    # 1.101.0 corrected the bundled price map (69 output, 66 input, 37 cache-read
+    # rates across 306 entries) and added per-entry `off_peak_pricing`, which
+    # `litellm.cost_calculator.cost_per_token` applies for us — so the `--profile`
+    # cost line is only accurate from 1.101.0 on.
+    #
+    # The floor is 1.113.0. Before it, litellm tried to create a Vertex / AI
+    # Studio `cachedContents` cache for any Gemini request carrying
+    # `cache_control`, and Gemini 4 answers that with a 400 (BerriAI/litellm
+    # #54999, backported to 1.113.0 in #55644). We mark `vertex_ai/` prefixes
+    # (`_CACHE_CONTROL_PREFIXES`) and treat a 400 as permanent, so an older
+    # litellm fails every lens call on Gemini 4. The 3.14 line shares the floor.
+    #
+    # The 3.14 cap is a SEPARATE constraint and stays. Its original reason —
+    # litellm shipped cp311–cp313 wheels only and its sdist needed pyo3 0.23
+    # (max 3.13) — no longer holds: since 1.97.0 it declares
+    # `requires-python <3.15` and ships `cp310-abi3` wheels that install on 3.14.
+    # But nothing here verifies 3.14: CI runs the gate on 3.11 only (the 3.12–3.14
+    # legs were dropped deliberately — openspec/changes/archive/
+    # 2026-07-25-reduce-ci-python-matrix), so lifting the cap would ship an
+    # untested combination. Lift it together with a 3.14 CI leg, not before.
+    "litellm>=1.113.0; python_version < '3.14'",
+    "litellm>=1.113.0,<1.116; python_version >= '3.14'",
     "pydantic>=2.7",
     "pyyaml>=6.0.3",
-    "tenacity>=9.1.4",
+    "tenacity>=9.2.1",
+    "tree-sitter>=0.25",
+    "tree-sitter-javascript>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-go>=0.25.0",
 ]
 
 # Per-provider auth deps for the keyless cloud paths. litellm normalises the
@@ -53,6 +74,13 @@ static-analysis = [
     # the odd one out: a Go binary with no wheel, fetched in the Dockerfile.
     "zizmor>=1.5",
 ]
+# `lgtmaybe mcp`: serve the local review to coding agents over the Model
+# Context Protocol (stdio). Optional because only agent users need the SDK and
+# its server stack; the command names this extra when it is missing. Written
+# against the 2.x API (`MCPServer`; 1.x called it `FastMCP`), hence the floor.
+mcp = [
+    "mcp>=2.3,<3",
+]
 
 [project.scripts]
 lgtmaybe = "lgtmaybe.cli:main"
@@ -72,6 +100,9 @@ dev = [
     "cdk-nag>=3,<4",
     "constructs>=10,<11",
     "pyjwt[crypto]>=2.10",
+    # The `mcp` extra, so the MCP server's in-process and stdio round-trip
+    # tests run in the CI gate rather than skipping.
+    "mcp>=2.3,<3",
     "pytest>=8",
     "ruff>=0.5",
     "mypy>=1.10",
@@ -111,9 +142,10 @@ pythonpath = ["src", "."]
 # default gate. They are DESELECTED here and opted into with `pytest -m e2e`
 # (a command-line -m overrides this one). Markers are registered so the strict
 # warning filter below never trips on an unknown mark.
-addopts = "-m 'not e2e'"
+addopts = "-m 'not e2e and not forgejo_contract'"
 markers = [
     "e2e: live end-to-end test against a local model server (deselected by default; run with -m e2e)",
+    "forgejo_contract: the Gitea adapter against a live Forgejo (deselected by default; run with -m forgejo_contract)",
 ]
 # Code-quality gate: using a deprecated API (ours, the stdlib's, or a dependency's
 # triggered on our hot path) is a hard error, not silent noise. This is fully
@@ -142,4 +174,9 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 # azure-identity is an optional extra (keyless Azure); it ships no stubs.
 module = ["azure.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# google-auth is an optional extra (Vertex); the ambient-GCP probe imports it lazily.
+module = ["google.*"]
 ignore_missing_imports = true

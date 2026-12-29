@@ -15,6 +15,7 @@ import respx
 
 from lgtmaybe.core.models import ReviewFinding, Severity
 from lgtmaybe.gitlab import GitLabGateway
+from tests.fakes import submission
 
 HOST = "gitlab.example.com"
 REPO = "group/sub/project"
@@ -25,9 +26,12 @@ TOKEN = "glpat-test"
 PROJECT = "group%2Fsub%2Fproject"
 API = f"https://{HOST}/api/v4/projects/{PROJECT}"
 MR_URL = f"{API}/merge_requests/{MR_IID}"
+# The user conftest's identity fixture answers for `GET /api/v4/user`; GitLab
+# ownership is decided by user id.
+BOT = "lgtmaybe-bot"
+BOT_ID = 99
 
 DIFF = """diff --git a/app.py b/app.py
-index 111..222 100644
 --- a/app.py
 +++ b/app.py
 @@ -1,3 +1,4 @@
@@ -66,15 +70,32 @@ def _gateway(client: httpx.Client | None = None) -> GitLabGateway:
     )
 
 
+def _stub_version(entries, *, base="base123", head="head456", start="start789", **changes):
+    version = {
+        "id": 42,
+        "base_commit_sha": base,
+        "head_commit_sha": head,
+        "start_commit_sha": start,
+    }
+    newer = {**version, "id": 43, "head_commit_sha": "intervening"}
+    respx.route(method="GET", url__regex=rf"{MR_URL}/versions(\?|$)").mock(
+        return_value=httpx.Response(200, json=[newer, version])
+    )
+    data = {
+        **version,
+        "diffs": entries,
+        "state": "collected",
+        "real_size": str(len(entries)),
+        "commits": [{"title": "add a thing"}],
+        **changes,
+    }
+    respx.get(f"{MR_URL}/versions/42").mock(return_value=httpx.Response(200, json=data))
+
+
 def _stub_context_routes() -> None:
     respx.get(f"{MR_URL}/raw_diffs").mock(return_value=httpx.Response(200, text=DIFF))
     respx.get(MR_URL).mock(return_value=httpx.Response(200, json=MR_DETAIL))
-    respx.route(method="GET", url__startswith=f"{MR_URL}/diffs").mock(
-        return_value=httpx.Response(200, json=[{"new_path": "app.py", "old_path": "app.py"}])
-    )
-    respx.route(method="GET", url__startswith=f"{MR_URL}/commits").mock(
-        return_value=httpx.Response(200, json=[{"title": "add a thing"}])
-    )
+    _stub_version([{"old_path": "app.py", "new_path": "app.py", "diff": DIFF[DIFF.index("@@") :]}])
     respx.route(method="GET", url__startswith=f"{API}/repository/files/").mock(
         return_value=httpx.Response(200, json={"content": "aW1wb3J0IG9z", "encoding": "base64"})
     )
@@ -147,7 +168,7 @@ class TestDiscussionFetching:
         gateway = _gateway()
 
         gateway.get_pr_context()  # counts open finding threads
-        gateway.post_review([FINDING], "summary")  # reads them again to de-dupe
+        gateway.post_review(submission([FINDING], "summary"))  # reads them again to de-dupe
 
         assert listed.call_count == 1
 
@@ -155,14 +176,10 @@ class TestDiscussionFetching:
 class TestPostReview:
     @respx.mock
     def test_renamed_file_uses_its_real_old_path(self) -> None:
-        renamed_diff = DIFF.replace("a/app.py b/app.py", "a/old.py b/app.py").replace(
-            "--- a/app.py", "--- a/old.py"
-        )
         _stub_context_routes()
         _stub_post_routes()
-        respx.get(f"{MR_URL}/raw_diffs").mock(return_value=httpx.Response(200, text=renamed_diff))
-        respx.route(method="GET", url__startswith=f"{MR_URL}/diffs").mock(
-            return_value=httpx.Response(200, json=[{"new_path": "app.py", "old_path": "old.py"}])
+        _stub_version(
+            [{"old_path": "old.py", "new_path": "app.py", "diff": DIFF[DIFF.index("@@") :]}]
         )
         created = respx.post(f"{MR_URL}/discussions").mock(
             return_value=httpx.Response(201, json={"id": "abc"})
@@ -170,7 +187,7 @@ class TestPostReview:
         gateway = _gateway()
 
         ctx = gateway.get_pr_context()
-        gateway.post_review([FINDING], "1 finding", diff=ctx.diff)
+        gateway.post_review(submission([FINDING], "1 finding", diff=ctx.diff))
 
         position = json.loads(created.calls[0].request.content)["position"]
         assert position["old_path"] == "old.py"
@@ -184,10 +201,70 @@ class TestPostReview:
         )
         gateway = _gateway()
 
-        gateway.post_review([], "summary", diff=DIFF)
+        gateway.post_review(submission([], "summary", diff=DIFF))
         gateway.post_describe_comment("description")
         gateway.post_diagram_comment("diagram")
 
+        assert listed.call_count == 1
+
+    @respx.mock
+    def test_a_note_posted_this_run_is_edited_by_a_same_run_notice(self) -> None:
+        """A posted note joins the run's cache, so a later notice edits it.
+
+        First review on an MR: the summary posts, then a required diagram call
+        fails and the CLI posts a failure notice. That notice re-reads the
+        watermark and re-finds the summary; a stale cache would miss both and
+        post a second summary note the run then edits forever.
+        """
+        listed = respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        create = respx.post(f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(201, json={"id": 1})
+        )
+        edit = respx.put(f"{MR_URL}/notes/1").mock(return_value=httpx.Response(200, json={}))
+        gateway = _gateway()
+
+        gateway.post_review(submission([], "summary", diff=DIFF))
+        assert gateway.last_reviewed_sha() is None
+        gateway.post_review(submission([], "review failed", diff=DIFF))
+
+        assert create.call_count == 1
+        assert edit.called
+        assert listed.call_count == 1
+
+    @pytest.mark.parametrize(
+        "created",
+        [
+            httpx.Response(201, text="Created."),  # not JSON at all
+            httpx.Response(201, json=[1]),  # JSON, but not an object
+        ],
+        ids=["non-json", "non-dict"],
+    )
+    @respx.mock
+    def test_a_note_created_without_a_usable_id_is_reposted_not_edited(
+        self, created: httpx.Response
+    ) -> None:
+        """A degenerate create response still feeds the cache, minus the id.
+
+        The cached note carries our body and author, so the marker is found
+        without a refetch, but with no id to address the same-run notice
+        posts a fresh note rather than crashing or guessing an id.
+        """
+        listed = respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        create = respx.post(f"{MR_URL}/notes").mock(return_value=created)
+        edit = respx.put(url__startswith=f"{MR_URL}/notes/").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        gateway = _gateway()
+
+        gateway.post_review(submission([], "summary", diff=DIFF))
+        gateway.post_review(submission([], "review failed", diff=DIFF))
+
+        assert create.call_count == 2
+        assert not edit.called
         assert listed.call_count == 1
 
     @respx.mock
@@ -199,7 +276,7 @@ class TestPostReview:
         )
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
-        gateway.post_review([FINDING], "1 finding", diff=DIFF)
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))
 
         assert created.called
         payload = json.loads(created.calls[0].request.content)
@@ -220,9 +297,11 @@ class TestPostReview:
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
         gateway.post_review(
-            [FINDING.model_copy(update={"side": "LEFT", "line": 1, "anchor": "import os"})],
-            "1 finding",
-            diff=DIFF,
+            submission(
+                [FINDING.model_copy(update={"side": "LEFT", "line": 1, "anchor": "import os"})],
+                "1 finding",
+                diff=DIFF,
+            )
         )
 
         position = json.loads(created.calls[0].request.content)["position"]
@@ -236,16 +315,37 @@ class TestPostReview:
         )
         respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
             return_value=httpx.Response(
-                200, json=[{"id": 55, "body": "old summary\n\n<!-- lgtmaybe -->"}]
+                200,
+                json=[{"id": 55, "body": "old summary\n\n<!-- lgtmaybe -->", "author": {"id": 99}}],
             )
+        )
+        respx.get(f"https://{HOST}/api/v4/user").mock(
+            return_value=httpx.Response(200, json={"id": 99})
         )
         edit = respx.put(f"{MR_URL}/notes/55").mock(return_value=httpx.Response(200, json={}))
         create = respx.post(f"{MR_URL}/notes").mock(return_value=httpx.Response(201, json={}))
 
-        _gateway().post_review([], "👍 LGTM!", diff=DIFF)
+        _gateway().post_review(submission([], "👍 LGTM!", diff=DIFF))
 
         assert edit.called
         assert not create.called
+
+    @respx.mock
+    def test_the_summary_note_keeps_the_risk_marker(self) -> None:
+        """The engine stamps the risk verdict; the adapter must post it verbatim."""
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        create = respx.post(f"{MR_URL}/notes").mock(return_value=httpx.Response(201, json={}))
+
+        _gateway().post_review(
+            submission([], "0 findings · risk high\n<!-- lgtmaybe-risk:high -->", diff=DIFF)
+        )
+
+        assert "<!-- lgtmaybe-risk:high -->" in json.loads(create.calls[0].request.content)["body"]
 
     @respx.mock
     def test_a_finding_already_discussed_is_not_posted_again(self) -> None:
@@ -264,6 +364,7 @@ class TestPostReview:
                                 "body": f"old\n<!-- lgtmaybe-finding:{already} -->",
                                 "resolved": False,
                                 "position": {"new_path": "app.py"},
+                                "author": {"id": BOT_ID},
                             }
                         ],
                     }
@@ -280,7 +381,7 @@ class TestPostReview:
 
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
-        gateway.post_review([FINDING], "1 finding", diff=DIFF)
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))
 
         assert not created.called
 
@@ -298,6 +399,7 @@ class TestPostReview:
                             {
                                 "body": f"old\n<!-- lgtmaybe-finding:{already} -->",
                                 "resolved": False,
+                                "author": {"id": BOT_ID},
                             }
                         ]
                     }
@@ -318,7 +420,7 @@ class TestPostReview:
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
 
-        gateway.post_review(findings, "2 findings", diff=duplicate_diff)
+        gateway.post_review(submission(findings, "2 findings", diff=duplicate_diff))
 
         assert created.call_count == 1
 
@@ -355,7 +457,7 @@ class TestPostReview:
 
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
-        gateway.post_review([FINDING], "1 finding", diff=DIFF)
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))
 
         assert created.called
 
@@ -370,7 +472,11 @@ class TestPostReview:
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
         gateway.post_review(
-            [FINDING.model_copy(update={"line": 999, "anchored": False})], "1 finding", diff=DIFF
+            submission(
+                [FINDING.model_copy(update={"line": 999, "anchored": False})],
+                "1 finding",
+                diff=DIFF,
+            )
         )
 
         body = json.loads(create.calls[0].request.content)["body"]
@@ -395,6 +501,7 @@ class TestThreadResolution:
                     "resolved": False,
                     "resolvable": True,
                     "position": {"new_path": "app.py"},
+                    "author": {"id": BOT_ID},
                 }
             ],
         },
@@ -455,8 +562,15 @@ class TestThreadResolution:
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
         gateway.list_active_findings()
-        gateway.set_validated_fixed_threads({"thread-1"})
-        gateway.post_review([], "👍 LGTM!", diff=DIFF)
+        gateway.post_review(
+            submission(
+                [],
+                "👍 LGTM!",
+                diff=DIFF,
+                completed_sha="head456",
+                validated_fixed_threads={"thread-1"},
+            )
+        )
 
         assert reply.called, "a resolved finding is explained before it is closed"
         assert resolve.called
@@ -478,8 +592,7 @@ class TestThreadResolution:
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
         gateway.list_active_findings()
-        gateway.set_validated_fixed_threads(set())
-        gateway.post_review([], "👍 LGTM!", diff=DIFF)
+        gateway.post_review(submission([], "👍 LGTM!", diff=DIFF, validated_fixed_threads=set()))
 
         assert not resolve.called
 
@@ -489,6 +602,188 @@ class TestThreadResolution:
             return_value=httpx.Response(200, json=self.DISCUSSIONS)
         )
         assert _gateway().count_open_finding_threads() == 1
+
+
+def _whoami(monkeypatch: pytest.MonkeyPatch, response: httpx.Response) -> list[httpx.Request]:
+    """Answer `GET /api/v4/user` with *response*, recording each lookup."""
+    original = httpx.Client.send
+    lookups: list[httpx.Request] = []
+
+    def send(client: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v4/user":
+            lookups.append(request)
+            response.request = request
+            return response
+        return original(client, request, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    return lookups
+
+
+def _discussion(thread_id: str, body: str, author: str) -> dict:
+    return {
+        "id": thread_id,
+        "notes": [
+            {
+                "id": 1,
+                "body": body,
+                "resolved": False,
+                "position": {"new_path": "app.py"},
+                "author": {"id": BOT_ID if author == BOT else 4321},
+            }
+        ],
+    }
+
+
+class TestAuthorship:
+    """Hidden ids and markers count only on notes the posting identity wrote.
+
+    The identity id is a prose-free hash of path, lens and anchor, so an MR
+    author can compute it, post it in a discussion of their own, and then push
+    the line it describes — the finding would never be posted.
+    """
+
+    @respx.mock
+    def test_a_forged_id_in_someone_elses_discussion_does_not_hide_a_finding(self) -> None:
+        from lgtmaybe.core.findings import finding_identity
+
+        forged = f"nice <!-- lgtmaybe-identity:{finding_identity(FINDING)} -->"
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(200, json=[_discussion("d1", forged, "mr-author")])
+        )
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        respx.post(f"{MR_URL}/notes").mock(return_value=httpx.Response(201, json={}))
+        created = respx.post(f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(201, json={})
+        )
+
+        gateway = _gateway()
+        gateway._diff_refs = MR_DETAIL["diff_refs"]
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))
+
+        assert created.called, "a stranger's copy of our id must not suppress the finding"
+
+    @respx.mock
+    def test_someone_elses_discussion_is_neither_active_nor_counted(self) -> None:
+        body = "<!-- lgtmaybe-finding:aaaaaaaaaaaa -->"
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(
+                200,
+                json=[_discussion("theirs", body, "mr-author"), _discussion("ours", body, BOT)],
+            )
+        )
+        gateway = _gateway()
+
+        assert [f.thread_id for f in gateway.list_active_findings()] == ["ours"]
+        assert gateway.count_open_finding_threads() == 1
+
+    @respx.mock
+    def test_someone_elses_note_carrying_our_marker_is_never_edited(self) -> None:
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {"id": 99, "body": "lol <!-- lgtmaybe -->", "author": {"id": 4321}},
+                    {"id": 55, "body": "old\n\n<!-- lgtmaybe -->", "author": {"id": BOT_ID}},
+                ],
+            )
+        )
+        theirs = respx.put(f"{MR_URL}/notes/99").mock(return_value=httpx.Response(403, json={}))
+        ours = respx.put(f"{MR_URL}/notes/55").mock(return_value=httpx.Response(200, json={}))
+
+        _gateway().post_review(submission([], "👍 LGTM!", diff=DIFF))
+
+        assert not theirs.called, "their note is not ours to edit"
+        assert ours.called, "our own summary is still edited in place"
+
+    @respx.mock
+    def test_an_unknown_posting_identity_re_posts_rather_than_hides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fail closed: with no login to compare, nothing on the MR counts as ours."""
+        from lgtmaybe.core.findings import finding_identity
+
+        _whoami(monkeypatch, httpx.Response(401))
+        ours = f"<!-- lgtmaybe-identity:{finding_identity(FINDING)} -->"
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(200, json=[_discussion("d1", ours, BOT)])
+        )
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(
+                200, json=[{"id": 55, "body": "<!-- lgtmaybe -->", "author": {"id": BOT_ID}}]
+            )
+        )
+        edit = respx.put(f"{MR_URL}/notes/55").mock(return_value=httpx.Response(200, json={}))
+        create = respx.post(f"{MR_URL}/notes").mock(return_value=httpx.Response(201, json={}))
+        created = respx.post(f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(201, json={})
+        )
+
+        gateway = _gateway()
+        gateway._diff_refs = MR_DETAIL["diff_refs"]
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))
+
+        assert created.called, "a duplicate is better than a hidden finding"
+        assert create.called and not edit.called, "never edit a note we can't prove is ours"
+
+    @respx.mock
+    def test_the_posting_identity_is_looked_up_once_per_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lookups = _whoami(monkeypatch, httpx.Response(200, json={"id": BOT_ID}))
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(
+                200, json=[_discussion("d1", "<!-- lgtmaybe-finding:a -->", BOT)]
+            )
+        )
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(
+                200, json=[{"id": 55, "body": "<!-- lgtmaybe -->", "author": {"id": BOT_ID}}]
+            )
+        )
+        respx.put(f"{MR_URL}/notes/55").mock(return_value=httpx.Response(200, json={}))
+        gateway = _gateway()
+
+        gateway.count_open_finding_threads()
+        gateway.post_review(submission([], "👍 LGTM!", diff=DIFF))
+
+        assert len(lookups) == 1
+
+
+class TestConversation:
+    @respx.mock
+    def test_lists_human_and_bot_notes_but_not_system_notes(self) -> None:
+        """GitLab's own "added 1 commit" notes are events, not anyone's overview."""
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {"body": "added 1 commit", "system": True, "author": {"username": "a"}},
+                    {"body": "walkthrough", "system": False, "author": {"username": "bot"}},
+                    {"body": None},
+                ],
+            )
+        )
+
+        assert _gateway().list_conversation_comments() == [("bot", "walkthrough"), ("", "")]
+
+    @respx.mock
+    def test_shares_the_notes_fetch_with_the_upserts(self) -> None:
+        _stub_post_routes()
+        listed = respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        gateway = _gateway()
+
+        gateway.list_conversation_comments()
+        gateway.post_diagram_comment("diagram")
+
+        assert listed.call_count == 1
 
 
 class TestCapabilities:
@@ -503,14 +798,18 @@ class TestCapabilities:
             "SupportsLabels",
             "SupportsChecks",
             "SupportsThreadResolution",
+            "SupportsConversation",
+            "SupportsIncremental",
+            "SupportsScanManifests",
+            "SupportsFeedback",
         ):
             assert isinstance(gateway, getattr(ports, name)), name
 
-    def test_does_not_claim_incremental_review(self) -> None:
-        """Reviewing an increment needs a diff between two commits; that comes later."""
+    def test_does_not_claim_a_base_checkout(self) -> None:
+        """Symbol lookup clones the base branch; nothing on GitLab offers that yet."""
         from lgtmaybe.core import ports
 
-        assert not isinstance(GitLabGateway.__new__(GitLabGateway), ports.SupportsIncremental)
+        assert not isinstance(GitLabGateway.__new__(GitLabGateway), ports.SupportsBaseCheckout)
 
 
 class TestLabels:
@@ -566,7 +865,7 @@ class TestResilience:
 
         gateway = _gateway()
         gateway._diff_refs = MR_DETAIL["diff_refs"]
-        gateway.post_review([FINDING], "1 finding", diff=DIFF)  # must not raise
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))  # must not raise
 
         assert note.called, "the summary still posts"
         body = json.loads(note.calls[0].request.content)["body"]
@@ -581,7 +880,7 @@ class TestResilience:
         )
         note = respx.post(f"{MR_URL}/notes").mock(return_value=httpx.Response(201, json={}))
 
-        _gateway().post_review([FINDING], "1 finding", diff=DIFF)
+        _gateway().post_review(submission([FINDING], "1 finding", diff=DIFF))
 
         assert not created.called
         assert "Hardcoded password" in json.loads(note.calls[0].request.content)["body"]
@@ -627,8 +926,11 @@ class TestResolveFixedIsHonoured:
             resolve_fixed=resolve_fixed,
         )
         gateway.list_active_findings()
-        gateway.set_validated_fixed_threads({"thread-1"})
-        gateway.post_review([], "👍 LGTM!")
+        gateway.post_review(
+            submission(
+                [], "👍 LGTM!", completed_sha="head456", validated_fixed_threads={"thread-1"}
+            )
+        )
         return resolve
 
     @respx.mock
@@ -638,3 +940,149 @@ class TestResolveFixedIsHonoured:
     @respx.mock
     def test_nothing_resolves_when_the_setting_is_off(self) -> None:
         assert not self._post_with(False).called
+
+
+def _forged_comment(target: ReviewFinding) -> str:
+    """Our comment on an unrelated finding whose suggestion carries *target*'s ids.
+
+    The suggestion is code applied with one click, so it is posted verbatim, and
+    a model steered by a fork PR can write any finding's hidden ids into it.
+    """
+    from lgtmaybe.core.comment import render_inline_body
+    from lgtmaybe.core.findings import finding_fingerprint, finding_identity
+
+    ids = (
+        f"<!-- lgtmaybe-finding:{finding_fingerprint(target.path, target.title)} -->\n"
+        f"<!-- lgtmaybe-identity:{finding_identity(target)} -->"
+    )
+    decoy = target.model_copy(
+        update={"path": "other.py", "title": "Unrelated", "suggestion": f"x = 1  {ids}"}
+    )
+    body = render_inline_body(decoy)
+    assert ids in body, "the suggestion is posted verbatim"
+    return body
+
+
+class TestForgedFindingIds:
+    """Only the ids appended after the suggestion fence name a discussion's finding."""
+
+    @staticmethod
+    def _discussions() -> None:
+        respx.route(method="GET", url__startswith=f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "d1",
+                        "notes": [
+                            {
+                                "id": 9,
+                                "body": _forged_comment(FINDING),
+                                "author": {"id": BOT_ID},
+                                "resolved": False,
+                                "position": {"new_path": "other.py"},
+                            }
+                        ],
+                    }
+                ],
+            )
+        )
+
+    @respx.mock
+    def test_a_forged_id_in_a_suggestion_does_not_suppress_the_real_finding(self) -> None:
+        self._discussions()
+        respx.route(method="GET", url__startswith=f"{MR_URL}/notes").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        respx.post(f"{MR_URL}/notes").mock(return_value=httpx.Response(201, json={}))
+        created = respx.post(f"{MR_URL}/discussions").mock(
+            return_value=httpx.Response(201, json={})
+        )
+
+        gateway = _gateway()
+        gateway._diff_refs = MR_DETAIL["diff_refs"]
+        gateway.post_review(submission([FINDING], "1 finding", diff=DIFF))
+
+        assert created.called, "the forged id suppressed a finding never posted"
+
+    @respx.mock
+    def test_active_findings_read_the_stamp_not_a_forged_suggestion(self) -> None:
+        from lgtmaybe.core.findings import finding_fingerprint, finding_identity
+
+        self._discussions()
+
+        [active] = _gateway().list_active_findings()
+
+        decoy = FINDING.model_copy(update={"path": "other.py", "title": "Unrelated"})
+        assert active.fingerprint == finding_fingerprint("other.py", "Unrelated")
+        assert active.identity == finding_identity(decoy)
+
+
+class TestFilePathStaysUnderTheFilesRoute:
+    @pytest.mark.parametrize("path", ["", ".", "..", "../x", "a/./b"])
+    def test_a_path_that_is_not_in_the_repository_sends_no_request(self, path: str) -> None:
+        requested: list[str] = []
+
+        def _serve(request: httpx.Request) -> httpx.Response:
+            requested.append(str(request.url))
+            return httpx.Response(200, json={"content": "aW1wb3J0IG9z"})
+
+        gateway = _gateway(httpx.Client(transport=httpx.MockTransport(_serve)))
+
+        assert gateway._get_file_content(path, "deadbeef") is None
+        assert requested == []
+
+    def test_a_leading_dot_slash_is_dropped(self) -> None:
+        requested: list[bytes] = []
+
+        def _serve(request: httpx.Request) -> httpx.Response:
+            requested.append(request.url.raw_path)
+            return httpx.Response(200, json={"content": "aW1wb3J0IG9z"})
+
+        gateway = _gateway(httpx.Client(transport=httpx.MockTransport(_serve)))
+
+        assert gateway._get_file_content("./src/app.py", "deadbeef") == "import os"
+        assert gateway._get_file_content("./../x", "deadbeef") is None
+        assert [raw.split(b"/files/")[1] for raw in requested] == [b"src%2Fapp.py?ref=deadbeef"]
+
+
+@respx.mock
+def test_restored_head_uses_its_own_version() -> None:
+    _stub_context_routes()
+    _stub_version(
+        [{"new_path": "app.py", "old_path": "app.py", "diff": "@@ -0,0 +1 @@\n+original\n"}]
+    )
+    ctx = _gateway().get_pr_context()
+    assert ctx.head_sha == "head456"
+    assert "+original" in ctx.diff
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"head_commit_sha": "different"},
+        {"base_commit_sha": "different"},
+        {"start_commit_sha": "different"},
+        {"state": "overflow"},
+        {"real_size": "2"},
+        {"diffs": [{"old_path": "app.py", "new_path": "app.py", "collapsed": True, "diff": ""}]},
+    ],
+)
+@respx.mock
+def test_rejects_mismatched_or_partial_version(change) -> None:
+    _stub_context_routes()
+    _stub_version([{"old_path": "app.py", "new_path": "app.py", "diff": ""}], **change)
+    with pytest.raises(RuntimeError, match="version"):
+        _gateway().get_pr_context()
+
+
+@respx.mock
+def test_malformed_optional_commit_subjects_do_not_block_a_verified_version() -> None:
+    _stub_context_routes()
+    _stub_version(
+        [{"old_path": "app.py", "new_path": "app.py", "diff": DIFF[DIFF.index("@@") :]}],
+        commits=[None, {"title": 123}, {"title": "real title"}],
+    )
+    ctx = _gateway().get_pr_context()
+    assert ctx.diff == DIFF
+    assert ctx.commit_messages == ["real title"]

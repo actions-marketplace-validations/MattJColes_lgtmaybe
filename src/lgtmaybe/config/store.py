@@ -10,10 +10,10 @@ from __future__ import annotations
 import os
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, get_origin
 
 import yaml
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from lgtmaybe.core.models import ReviewConfig
 
@@ -71,13 +71,33 @@ def _validate_key(key: str) -> None:
             "API keys are read from the environment, not stored in config. "
             "Set the provider's env var (e.g. OPENAI_API_KEY) or pass --api-key."
         )
-    if key not in ReviewConfig.model_fields:
-        valid = ", ".join(sorted(ReviewConfig.model_fields))
+    # The flat key set: a grouped setting (`max_input_tokens`) is stored under
+    # its own name, which ReviewConfig lifts into its group on load.
+    fields = ReviewConfig.flat_fields()
+    if key not in fields:
+        valid = ", ".join(sorted(fields))
         raise ValueError(f"unknown config key {key!r}; valid keys: {valid}")
 
 
 def _coerce(key: str, value: str) -> Any:
     """Coerce a string value to the field's type, storing enums as plain values."""
-    annotation = ReviewConfig.model_fields[key].annotation
-    coerced: Any = TypeAdapter(annotation).validate_strings(value)
+    # The FieldInfo rides along as Annotated metadata so its range limits
+    # (``ge``/``le``) apply here: a bare annotation would save a value that
+    # fails every later load.
+    field = ReviewConfig.flat_fields()[key]
+    annotation = field.annotation
+    if get_origin(annotation) is list or (
+        isinstance(annotation, type) and issubclass(annotation, BaseModel)
+    ):
+        raise ValueError(
+            f"{key} holds a list or mapping, which `config set` cannot take; "
+            f"edit {user_config_path()} or the repo's .lgtmaybe.yml instead"
+        )
+    annotated: Any = Annotated[annotation, field]
+    adapter: TypeAdapter[Any] = TypeAdapter(annotated)
+    try:
+        coerced: Any = adapter.validate_strings(value)
+    except ValidationError as exc:
+        reason = exc.errors()[0]["msg"]
+        raise ValueError(f"invalid value {value!r} for {key}: {reason}") from exc
     return coerced.value if isinstance(coerced, Enum) else coerced

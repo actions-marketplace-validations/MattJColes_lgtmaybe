@@ -2,22 +2,24 @@
 
 ## Purpose
 
-The engine (`engine/engine.py`) that turns a PR context into findings: a
+The engine (`engine/engine.py`, its preparation stages in
+`engine/stages.py`) that turns a PR context into findings: a
 composable pipeline — redact → split → cap → static-analysis → triage →
 expand → batch → fan-out per lens → parse → merge/dedupe → snap → reflect →
-filter — with budget behaviors that degrade loudly, never silently.
+filter — with budget behaviors that degrade loudly, never silently. The
+budget and truncation ladder live in `budget-and-truncation`; static analysis
+and triage in `static-analysis-and-triage`.
 
 ## Requirements
 
 ### Requirement: The pipeline degrades loudly, never silently
 
-`LLMReviewEngine.review` SHALL run the stages in order and, whenever any lens
-call fails or is skipped, return partial results with a notice plus a hidden
-incomplete marker — never a silent LGTM. A call skipped past either soft
-whole-review ceiling — the deadline (`max_review_seconds`) or the billable-token
-budget (`max_review_tokens`, off by default) — counts as a failed call, so the
-ceilings are contributors to that notice rather than its only source. Any
-stage failure surfaces to the caller.
+`LLMReviewEngine.review` SHALL run stages in order. Failed or skipped lens
+calls yield partial results with a notice and hidden incomplete marker. This
+includes calls past soft limits (`max_review_seconds` or billable
+`max_review_tokens`, off by default). Surface stage failures and reviewable
+code no configured lens can review (e.g. `categories: [spec]` without a
+matching spec or linked issue).
 <!-- anchor: engine.review -->
 
 #### Scenario: a lens call fails
@@ -31,7 +33,8 @@ stage failure surfaces to the caller.
 - **THEN** they are skipped and the summary carries the same partial-results notice
 
 #### Scenario: token budget is exhausted mid-review
-- **WHEN** the run's billable tokens reach `max_review_tokens` with calls queued
+- **WHEN** the review's own billable tokens (never another review's on the same
+  engine or process) reach `max_review_tokens` with calls queued
 - **THEN** they are skipped and the summary names the budget alongside the
   partial-results notice, so a spend stop is never read as a clean review
 
@@ -46,26 +49,45 @@ stage failure surfaces to the caller.
 - **THEN** the summary says so instead of claiming LGTM — this run's count covers
   what it reviewed now, which an incremental run may not include
 
+### Requirement: The summary names the lenses that completed
+
+Every summary SHALL carry a hidden `<!-- lgtmaybe-lenses:… -->` marker listing,
+sorted and comma-separated, the lenses that completed every call they were
+given. A gate that wants "every lens ran" needs a positive list: a lens that
+never ran leaves no failure notice to find. A lens with any failed or skipped
+call is left out — the failure notice already names it — and the marker family
+is disjoint from the summary, finding, reviewed and incomplete markers.
+<!-- anchor: engine.lenses-marker -->
+
+#### Scenario: a clean fast-preset round
+- **WHEN** all four fast-preset calls succeed and no spec matched
+- **THEN** the summary ends with `lgtmaybe-lenses:artefacts,code-health,correctness,security`
+
+#### Scenario: one lens fails
+- **WHEN** the security lens's call raises and the others succeed
+- **THEN** the marker lists the other three and the incomplete notice names security
+
 ### Requirement: Per-lens fan-out through one bounded executor
 
 Every `(batch, lens)` call SHALL run through one global bounded executor sized
-by `max_concurrency` (auto: six, every provider). The
-executor size SHALL determine only how the preset's calls are scheduled, never
-how many there are. The rescue wave and the oversized-batch split each run in a
-pool of their own, entered only after the fan-out's has closed or from a worker
-that is already blocked — a worker that submits to its own pool and waits on the
-result deadlocks once that pool saturates.
+by `max_concurrency` (auto: six, every provider). The executor size SHALL
+determine only how the preset's calls are scheduled, never how many there are.
 <!-- anchor: engine.fan-out -->
+
+#### Scenario: Avoiding saturated pool deadlock
+- **WHEN** rescuing calls after fan-out closes or splitting an oversized batch
+  from a blocked worker
+- **THEN** each uses a separate pool so no worker waits for work queued to its
+  own pool
 
 #### Scenario: parallel-capable default review
 - **WHEN** a fast review uses cloud auto-concurrency
-- **THEN** the security, correctness, code-health, and artefacts calls share the
-  bounded executor and may overlap
+- **THEN** the security, correctness, code-health, artefacts, and architecture calls share the bounded executor and may overlap
 
 #### Scenario: single-worker review
 - **WHEN** a review sets `max_concurrency: 1` — a very slow local model, or a
   server whose own parallelism is one and whose calls must not queue
-- **THEN** the same four calls run within the single-worker pool, serially
+- **THEN** the same five calls run within the single-worker pool, serially
 
 #### Scenario: deep audit
 - **WHEN** a review uses the `full` preset
@@ -94,6 +116,11 @@ interrupt first, and a run with no failures SHALL cost no extra calls.
   cost. A reply that could not be parsed may still be reformatted once by a
   DIFFERENT request (see "An unparseable reply is reformatted once")
 
+#### Scenario: a split piece fails on the provider
+- **WHEN** an oversized batch was split and a piece failed on the provider
+- **THEN** the rescue re-runs only the pieces that failed that way, never the
+  oversized whole batch nor the pieces that answered
+
 #### Scenario: the re-run fails too
 - **WHEN** the rescue attempt fails as well
 - **THEN** the round reports itself incomplete, naming the lens it lost, and no
@@ -101,16 +128,19 @@ interrupt first, and a run with no failures SHALL cost no extra calls.
 
 ### Requirement: An unparseable reply is reformatted once
 
-A review reply that could not be parsed into findings SHALL be sent back to the
-model exactly once — carrying the reply and the output schema, and no diff —
-asking for it in the required shape. This is a different request from the one
-that failed, which is why it is not the identical re-run the rescue wave
-forbids. It SHALL be skipped for a truncated or empty reply, SHALL re-check
-every ceiling first, SHALL never reformat its own output, and SHALL be able only
-to ADD findings: any failure leaves the call's existing failure reason intact.
-A reformatted lens SHALL count as complete and SHALL be named in the summary,
-since a model that needs this is not honouring the schema.
+A review reply that could not be parsed into findings SHALL be sent back to
+the model exactly once — carrying the reply and the output schema, and no diff
+— asking for it in the required shape. This is a different request from the
+one that failed, which is why it is not the identical re-run the rescue wave
+forbids. A reformatted lens SHALL count as complete and SHALL be named in the
+summary, since a model that needs this is not honouring the schema.
 <!-- anchor: engine.repair -->
+
+#### Scenario: Guarding the reformat
+- **WHEN** considering repair
+- **THEN** skip truncated or empty replies, recheck all ceilings first and
+  never reformat a repair. Only add findings and preserve the original failure
+  reason on any failure.
 
 #### Scenario: the model answers in prose
 - **WHEN** a lens returns a complete review in the wrong wrapper
@@ -129,17 +159,20 @@ since a model that needs this is not honouring the schema.
 
 ### Requirement: A schema-bound parse failure is re-asked without the schema
 
-A parse failure on a call that sent the provider's JSON schema SHALL be re-asked
-once with the schema omitted, when the reformat above could not recover it.
-This is the last of three structured-output fallbacks and the only one the
-adapter cannot detect for itself: a reply that is non-empty and well-formed on
-the wire, but is not findings, looks like a clean success from there. It SHALL
-run only after the reformat, which is an order of magnitude cheaper; SHALL never
-re-ask its own output; and SHALL re-check every ceiling first. A re-run that
-parses SHALL mark that model so later calls skip the schema, and SHALL be named
-in the summary; a re-run that fails SHALL mark nothing, since one bad reply does
-not prove a broken schema mode.
+A parse failure on a call that sent the provider's JSON schema SHALL be
+re-asked once with the schema omitted, when the reformat above could not
+recover it. This is the last of three structured-output fallbacks and the only
+one the adapter cannot detect for itself: a reply that is non-empty and
+well-formed on the wire, but is not findings, looks like a clean success from
+there.
 <!-- anchor: engine.schemaless-retry -->
+
+#### Scenario: Retry safeguards
+- **WHEN** a reformat (an order of magnitude cheaper) has failed and all
+  ceilings are rechecked
+- **THEN** never re-ask a retry's own output. If the retry parses, mark that
+  model to skip schema later and name the retry in the summary. Failure marks
+  nothing because one bad reply cannot prove broken schema mode.
 
 #### Scenario: the model's JSON mode produces unreadable replies
 - **WHEN** a lens returns non-empty prose under `response_format` and the
@@ -160,25 +193,50 @@ not prove a broken schema mode.
 ### Requirement: Findings merge and dedupe across lenses
 
 After the fan-out, findings SHALL be merged and de-duplicated keyed on
-path/line/side, so overlapping lenses never post the same comment twice.
+path/line/side, so overlapping lenses never post the same comment twice. The
+merge SHALL run after suppression and the evidence gate, so a copy those drop
+never displaces its location's surviving finding. At a shared key the merge
+SHALL prefer an anchored finding over an unanchored one, because an unanchored
+line is the model's guess.
 <!-- anchor: engine.dedupe -->
+
+#### Scenario: Separate tool hits
+- **WHEN** merging scan findings
+- **THEN** also key on title so distinct hits never merge with one another or
+  with model findings
 
 #### Scenario: two lenses flag the same line
 - **WHEN** security and correctness both return a finding on one line
 - **THEN** a single finding survives the merge
 
+#### Scenario: the winning copy is gated
+- **WHEN** a critical finding with no failure scenario and an evidenced medium
+  finding share a line
+- **THEN** the evidenced finding survives, and the review is not reported clean
+
+#### Scenario: an unanchored copy would win the location
+- **WHEN** an anchored medium finding and an unanchored medium finding with a
+  longer body share a line
+- **THEN** the anchored finding survives, so the unanchored severity floor
+  cannot empty the review into a false clean verdict
+
+#### Scenario: two advisories at one lockfile line
+- **WHEN** osv-scanner reports two advisories, both at line 1 of `uv.lock`
+- **THEN** both findings survive the merge
+
 ### Requirement: Line anchoring never trusts model arithmetic
 
-Each finding carries a verbatim `anchor` line; the engine SHALL re-anchor
-`line` to the real changed line whose content matches (exact → whitespace →
-unique substring, nearest-to-model-line tiebreak). An anchor matching nothing
-marks the finding `anchored=False` so the gateway demotes it rather than
-posting on a wrong line.
+The engine SHALL match by exact text, whitespace or unique substring, nearest
+on ties. Only unmatched single-line defect anchors (32+ trimmed characters,
+reviewed file) may move to a same-extension sibling on a unique exact side
+match. Demote misses except non-scan RIGHT anchors quoting deletions verbatim,
+which are dropped. Retain diagnoses without unsafe JS/TS edits. Drop redundant
+copy advice on proven temporary arrays.
 <!-- anchor: engine.snap -->
 
-#### Scenario: model miscounts the line
-- **WHEN** a finding's `line` is off but its `anchor` text matches a changed line
-- **THEN** the finding snaps to the matching line before posting
+#### Scenario: miscount
+- **WHEN** the anchor matches a different changed line
+- **THEN** snap to that line
 
 ### Requirement: Path filters apply after the skip filter
 
@@ -199,13 +257,11 @@ on every host.
 
 ### Requirement: Oversized single files are skipped and named
 
-A file whose own patch exceeds `max_file_diff_lines` SHALL be dropped in the
-same stage as the skip and path filters — before batching, so no model call and
-no recursive walk ever sees it — and every dropped path SHALL be named in the
-summary notice, because a silent drop reads as "everything was covered". The
-skip SHALL NOT count towards `max_files`, exactly like a lockfile skip. `0`
-disables the cap. This is the deterministic backstop for generated content the
-name-based filter cannot recognise.
+A patch over `max_file_diff_lines` SHALL be dropped with skip and path filters
+before batching so no model call or recursive walk sees it. Name every dropped
+path in the summary notice to disclose incomplete coverage. Like a lockfile
+skip it does not count towards `max_files`. This catches generated content
+missed by name filters. Set `0` to disable the cap.
 <!-- anchor: engine.size-cap -->
 
 #### Scenario: a hand-named generated data blob
@@ -216,214 +272,35 @@ name-based filter cannot recognise.
 - **WHEN** `max_file_diff_lines` is `0`
 - **THEN** no file is skipped for size and no size notice is posted
 
-### Requirement: The batching budget is fitted to the model's window
-
-The engine SHALL cap a defaulted `max_input_tokens` at the prompt budget the
-provider reports for its model (feature-detected `input_budget()`; the litellm
-adapter reads litellm's model map, or ollama's `num_ctx`, less the output
-ceiling it sends), before batching. A value the user configured SHALL be left
-alone, a provider with no method or no opinion SHALL change nothing, and the
-fit is only ever downward — the default is also a spend ceiling. Without it a
-100k batch is refused by a 65k-window model and silently truncated by ollama.
-<!-- anchor: engine.input-budget -->
-
-#### Scenario: the model's window is smaller than the default
-- **WHEN** `max_input_tokens` is unset and the provider reports a smaller budget
-- **THEN** batches are built against the reported budget, and the fit is logged
-
-#### Scenario: the user set a budget
-- **WHEN** `max_input_tokens` is configured, even above what the provider reports
-- **THEN** the configured value is used unchanged
-
-### Requirement: Over-budget files walk hunk-by-hunk
-
-When one file's diff exceeds `max_input_tokens`, the engine SHALL decompose it
-into per-hunk mini-diffs (each keeping its file header so line/side still bind
-to the real diff) and batch those normally — nothing is dropped and each
-call's context stays small. A hunk still over budget on its own SHALL be cut
-further into budget-sized slices, each given a recomputed `@@` header. Files
-within budget are reviewed whole.
-<!-- anchor: engine.recursive-walk -->
-
-#### Scenario: single file exceeds the budget
-- **WHEN** a file's patch alone is over `max_input_tokens` and `recursive` is on
-- **THEN** each of its hunks is reviewed as its own mini-diff
-
-#### Scenario: a brand-new file is one enormous hunk
-- **WHEN** the file has no hunk boundary to cut at and is over budget
-- **THEN** the hunk itself is sliced to fit, line numbers still binding
-
-### Requirement: An oversized batch is retried smaller, never repeated
-
-A lens call that exhausts a per-request budget SHALL be retried on smaller
-pieces of the same batch rather than re-sent unchanged: one split level, the
-pieces reviewed concurrently, the shrink disclosed in the summary. Three budgets
-trigger it: the wall clock, the `max_tokens` ceiling an answer hits, and the
-context window a prompt is refused by (`ProviderInputTooLarge`, nothing to
-salvage). Findings completed before a truncation SHALL be kept; the lens fails.
-<!-- anchor: engine.timeout-split -->
-
-#### Scenario: a multi-file batch times out
-- **WHEN** a lens call on a batch of several files exceeds its wall-clock budget
-- **THEN** the batch is halved by file and each half reviewed in its own call, and
-  the summary reports that a batch was shrunk
-
-#### Scenario: a single-file batch times out
-- **WHEN** the timed-out batch holds one file
-- **THEN** its hunks are divided into two groups, one review call each, so an
-  oversized lone file still shrinks
-
-#### Scenario: a call runs past its output ceiling, or its context window
-- **WHEN** a lens call's answer stops at the `max_tokens` ceiling, or its prompt
-  is refused for the window (which alone may also slice inside a lone hunk)
-- **THEN** the batch is split the same way; findings finished before a cut are kept
-
-#### Scenario: a piece exhausts its budget as well
-- **WHEN** a piece of an already-split batch times out or truncates again
-- **THEN** it fails as an ordinary failed call naming `max_tokens` — no recursion,
-  and no escalation of its own: that is the whole batch's to spend
-
-#### Scenario: one piece answers and another fails
-- **WHEN** part of a split batch is reviewed and part fails
-- **THEN** the findings are kept AND the failure is reported, so the summary never
-  claims a shrunk batch was reviewed when some of it was not
-
-#### Scenario: the pieces are reviewed
-- **WHEN** a batch is split
-- **THEN** its pieces run together in an executor of their own, bounded by the
-  backend's concurrency — never resubmitted into the pool this call occupies
-
-### Requirement: A split is only attempted when covering less can help
-
-A truncation that spent essentially the whole ceiling reasoning SHALL NOT be
-split, and SHALL name both a lower `reasoning_effort` and a higher `max_tokens`
-as the levers: a smaller payload does not shrink a thinking budget, so the split
-would re-spend the whole `max_tokens` ceiling on every piece and fail
-identically — but these counts cannot say whether the thinking expands to fill
-any ceiling given it or merely outgrew this one, and those two have opposite
-fixes. The decision reads the counts the failure carries, never its message.
-Findings completed before the cut are kept on this path too, and a failure that
-says nothing about size is not split at all.
-<!-- anchor: engine.reasoning-ceiling -->
-
-#### Scenario: the ceiling went on thinking
-- **WHEN** a lens call truncates having spent nearly the whole ceiling reasoning
-- **THEN** no pieces are reviewed, the salvage is kept, and the notice names both
-  levers, since the counts alone cannot say which one is the fix
-
-#### Scenario: the ceiling went on the answer
-- **WHEN** a truncated call spent only a small share of the ceiling reasoning
-- **THEN** the batch is split as usual — that call really did have more to say
-  than one response could hold
-
-#### Scenario: the route reports no reasoning count
-- **WHEN** a truncation carries no reasoning breakdown at all
-- **THEN** the batch is split as usual, because silence is not evidence of thinking
-
-#### Scenario: the failure says nothing about size
-- **WHEN** a lens call fails for any other reason (quota, bad key, unparseable)
-- **THEN** no split happens, because nothing suggests the payload was the problem
-
-### Requirement: A reasoning-bound truncation is retried once at a lower effort
-
-A lens whose truncation was reasoning-bound SHALL be re-run once with its
-`reasoning_effort` stepped down one level, merging its findings with the cut
-call's salvage — changing the one variable that can move a thinking budget.
-Exactly one attempt, always downward, never on a payload-bound truncation. With
-no effort configured the step SHALL be to a named floor, so a model reasoning at
-its own default is not the one with no lever; where the route would discard the
-override the original failure SHALL be reported instead of an identical request,
-and that judgement SHALL fail open. The retry SHALL re-check the deadline, token
-budget and interrupt first, and a lens that only answered after stepping down
-SHALL be named in the summary.
-<!-- anchor: engine.reasoning-step-down -->
-
-#### Scenario: the lower effort fits
-- **WHEN** a reasoning-bound truncation is re-run one level down and answers
-- **THEN** its findings join the review and the summary names the lens that
-  needed the lower setting
-
-#### Scenario: the lower effort truncates too
-- **WHEN** the step-down retry is itself reasoning-bound
-- **THEN** it reports and stops — one attempt, never a walk down the ladder
-#### Scenario: no effort was configured
-- **WHEN** a reasoning-bound truncation comes from a run that set no effort
-- **THEN** the retry goes out at the floor, in that provider's own effort shape
-
-#### Scenario: the route would discard the override
-- **WHEN** a floor would be sent to a route whose capability map omits the param
-- **THEN** nothing is retried — the request would go out identical to the one
-  that just failed, billed twice for one answer
-
-#### Scenario: there is no step to take
-- **WHEN** the configured effort is the lowest rung, or names no position on the
-  ladder at all
-- **THEN** nothing is retried and nothing is spent
-
-#### Scenario: a ceiling was reached while the first call was finishing
-- **WHEN** the deadline, token budget or a termination signal lands first
-- **THEN** the retry is not issued and the truncation is reported as it stands
-
-### Requirement: A truncation escalates to a second model only as a last resort
-
-A truncated lens SHALL be re-run once on `fallback_model` only after the remedy
-its token counts named has been tried on the primary and failed — a smaller
-payload for a payload-bound truncation, a lower `reasoning_effort` for a
-reasoning-bound one. Switching model says nothing about the failure: it re-sends
-the same request at the same ceiling, so it is last. Exactly one attempt, spent
-by the whole batch and never by each piece, skipped with no fallback configured,
-and re-checking the deadline, token budget and interrupt first. Lens calls SHALL
-therefore hand a truncation back rather than let the adapter switch model
-beneath them. A lens a second model answered SHALL be named in the summary
-alongside that model, however the switch happened.
-<!-- anchor: engine.model-escalation -->
-
-#### Scenario: the aimed remedy runs first
-- **WHEN** a lens truncates and a fallback model is configured
-- **THEN** the split or the step-down is attempted on the primary, and the
-  fallback is reached only if that attempt failed as well
-
-#### Scenario: the fallback answers
-- **WHEN** the escalated call parses
-- **THEN** its findings join the review, merged with the cut call's salvage, and
-  the summary names the lens and the model that answered it
-
-#### Scenario: the fallback truncates too
-- **WHEN** the second model runs out of output tokens as well
-- **THEN** it reports and stops — one second model, never a walk down a roster
-
-#### Scenario: a split's pieces all failed
-- **WHEN** every piece of a shrunk batch failed
-- **THEN** the batch buys ONE escalation, not one per piece
-
-#### Scenario: no fallback is configured
-- **WHEN** the run names no second model
-- **THEN** nothing is escalated and the requests are byte-identical to before
-
-#### Scenario: the adapter switched model by itself
-- **WHEN** a non-truncation failure was rescued by the adapter's own fallback
-- **THEN** the summary discloses it too, read off the model that answered
-
 ### Requirement: A lens may defer once for bounded read-only context
 
-With `mid_review_retrieval` on, a lens that answers `needs` SHALL be re-run once
-with those paths/symbols fetched read-only (redacted, capped at
-`MAX_FETCH_FILES` files and a quarter of `max_input_tokens`) appended to its own
-uncached block, never the shared prefix, and the two calls' findings merged.
-Off (the default) `needs` is never parsed and every prompt is byte-identical.
+With `mid_review_retrieval` on, a lens answering `needs` SHALL rerun once with
+read-only paths/symbols (redacted, capped at `MAX_FETCH_FILES` and a quarter
+of `max_input_tokens`) appended to its uncached block, never the shared
+prefix. Report only what fetched code changes and deduplicate repeats.
+Off by default, it leaves prompts byte-identical and never parses `needs`.
 <!-- anchor: engine.mid-review-retrieval -->
 
 #### Scenario: a lens asks to read a file
-- **WHEN** a lens answers `{"findings": [...], "needs": ["pkg/ledger.py"]}`
-- **THEN** that file is fetched read-only and the lens is re-run once with it,
-  and both calls' findings are kept and deduped
+- **WHEN** a lens requests an unseen file
+- **THEN** rerun with that file and keep prior findings unless validly withdrawn
+
+#### Scenario: a requested definition is outside a shown hunk
+- **WHEN** an unqualified name resolves to one batch file or is requested as `path::name`
+- **THEN** include the unique, partly or fully hidden head definition only if the rerun fits
+  with framing, preserving other requests
 
 #### Scenario: the re-run asks again
 - **WHEN** the re-run also answers with `needs`
 - **THEN** it is ignored — one hop per (batch, lens), so at most one extra call
 
+#### Scenario: a requested file is too big for the budget
+- **WHEN** a file does not fit what is left of the budget
+- **THEN** its outline is sent instead, with the bodies of the definitions the
+  diff names when those fit too; a file that fits is sent whole, as before
+
 #### Scenario: nothing readable comes back
-- **WHEN** every requested path/symbol resolves to nothing or exceeds the budget
+- **WHEN** nothing resolves or even an outline exceeds the budget
 - **THEN** the first call's findings stand, and the call is not a failure
 
 #### Scenario: the deferral arrives past a ceiling
@@ -435,17 +312,100 @@ Off (the default) `needs` is never parsed and every prompt is byte-identical.
 - **WHEN** `mid_review_retrieval` is off, or no read-only reader is injected
 - **THEN** no lens is asked for `needs` and none is ever re-run
 
+### Requirement: The retrieval re-run reports only what the fetched code changes
+
+The re-run SHALL be shown the first call's findings as a numbered, redacted
+EARLIER block on its own uncached block, told they are kept, and asked (schema
+`RerunResult`) for new findings plus `withdraw` entries (`index`, non-blank
+`reason`) for earlier findings the fetched code proves wrong. The result is
+the first call's findings minus valid withdrawals, plus the new ones.
+<!-- anchor: engine.retrieval-withdraw -->
+
+#### Scenario: Validating withdrawals
+- **WHEN** a rerun requests withdrawals
+- **THEN** read only the findings envelope, none with two envelopes. Honour
+  only if the primary answered the first request. Ignore out-of-range indices
+  and refuse to remove `security` or `critical` findings. Log honoured and
+  refused withdrawals (indices and counts only) and count both in the summary.
+
+#### Scenario: the fetched code disproves an earlier finding
+- **WHEN** the re-run answers `{"findings": [], "withdraw": [{"index": 0, "reason": "…"}]}`
+  for a `correctness` finding rated `high`
+- **THEN** that finding is dropped and the summary counts it as withdrawn
+
+#### Scenario: fetched text tries to withdraw a security finding
+- **WHEN** the re-run withdraws a `security` (or `critical`) finding
+- **THEN** the finding is kept and the summary names the refused withdrawal
+
+#### Scenario: the re-run does not parse, or not on the first try
+- **WHEN** the re-run is unparseable, cut off, answered by a recovery rung, or
+  answered after an adapter retry or by a fallback model
+- **THEN** every first-call finding is kept
+
+#### Scenario: an example object precedes the answer
+- **WHEN** a `{"withdraw": [...]}` example comes before the real envelope,
+  which says `"withdraw": []`
+- **THEN** nothing is withdrawn
+
+### Requirement: Related tests ride the tests lens and reflection by default
+
+With `related_tests` enabled by default and a corpus wired, the engine SHALL name
+the functions whose bodies the diff changes (ast-grep over head text, at most
+`MAX_CHANGED_SYMBOLS`), find the test files in the corpus that use those names, and
+prepend one wrapped TESTS block to the uncached block of the call carrying the
+`tests` category, never the shared prefix.
+<!-- anchor: engine.related-tests -->
+
+#### Scenario: Bounding test evidence
+- **WHEN** building a TESTS block from the trusted base checkout (GitHub) or local
+  worktree
+- **THEN** parse without execution. Include one line per function and redacted text
+  of up to `MAX_RELATED_TEST_FILES` unchanged files. Limit each insertion with
+  instructions to 4,000 tokens and one eighth of `max_input_tokens`. Reflection gets
+  the same block only for tests findings, otherwise zero bytes.
+
+#### Scenario: large diff (8,192+ tokens)
+- **WHEN** linked patches fit half the diff, 8,192 tokens and the batch budget
+- **THEN** also recheck sources with shown tests (tests lens) and changed tests
+  referencing backtick identifiers (spec lens), once each
+- **AND** audit those categories separately before merging same-line findings
+
+#### Scenario: a changed function has an existing test
+- **WHEN** the diff changes `parse` and `tests/test_parser.py` calls it
+- **THEN** the tests call shows that test, and every other call is unchanged
+
+#### Scenario: off, no corpus, or nothing found
+- **WHEN** the switch is off, the forge has no base checkout (GitLab, Gitea,
+  Azure DevOps), ast-grep fails, or no test references a changed function
+- **THEN** no block is sent and every prompt is byte-identical
+
+#### Scenario: a test file the PR changes
+- **WHEN** a referencing test file is in the PR's changed files
+- **THEN** it is named as changed but not read, because the diff shows it
+
+#### Scenario: an unchanged test exceeds the budget
+- **WHEN** a test file cannot fit
+- **THEN** omit its text and try smaller files, skipping the block if even the manifest cannot fit
+
 ### Requirement: Context expansion is asymmetric and bounded
 
 Hunks SHALL be padded with surrounding file content, budget-scaled and capped
 by `context_lines`: the full budget before the hunk, a quarter (floored at one
 line) after — the enclosing signature explains a change better than what
 follows. Inline positions stay bound to the real diff, so context-only lines
-never carry comments. Hunks whose padded windows meet are merged into one, with
-the span between them filled in as context, so the patch stays monotonic and no
-line is emitted twice. A definition widens the leading pad only while it still
+never carry comments. A definition widens the leading pad only while it still
 CONTAINS the hunk — one that closed above it encloses nothing.
 <!-- anchor: engine.context-expansion -->
+
+#### Scenario: Spare room in multiple intact batches
+- **WHEN** padding found no room, with retrieval and review token caps off
+- **THEN** retry enabled padding per batch only if all active prompts fit with
+  framing. Preserve file and batch boundaries.
+
+#### Scenario: Touching windows
+- **WHEN** padded windows meet
+- **THEN** merge the hunks and fill gaps with context so the patch stays
+  monotonic and each line appears once
 
 #### Scenario: context lines never take comments
 - **WHEN** a finding lands on an expansion-only line
@@ -458,86 +418,6 @@ CONTAINS the hunk — one that closed above it encloses nothing.
 #### Scenario: the change sits below a closed definition
 - **WHEN** a hunk is on module-level code after a function has ended
 - **THEN** the pad does not reach back into that function's body
-
-### Requirement: Triage never skips past the security floor
-
-With `triage_model` set, a cheap model SHALL rank files and skip
-plainly-non-substantive ones — but a deterministic floor (security
-paths/tokens, static-analysis hits, large hunks) always escalates past triage,
-any triage failure reviews everything, and skips are named in the summary.
-<!-- anchor: engine.triage -->
-
-#### Scenario: triage tries to skip a security-sensitive file
-- **WHEN** a file the cheap model would skip matches the security floor
-- **THEN** the strong model reviews it anyway
-
-### Requirement: Static analysis runs sandboxed
-
-Installed tools SHALL run sandboxed when static analysis is enabled — scrubbed
-env, no network, hard timeout, throwaway temp dir, never a checkout, and rules
-read only from a local path — bundled with the package or configured — never a
-network rule registry. Paths MUST be canonical forward-slash repository
-paths. On Windows the scrubbed environment MUST pass through process-critical
-system variables while pinning user config and profile directories to the temp
-root. A tool that is not installed is skipped, and any tool failure degrades to
-no output from that tool rather than failing the review.
-<!-- anchor: engine.static-analysis -->
-
-#### Scenario: a rules-driven tool has no rules
-- **WHEN** static analysis runs a rules-driven tool for which no rules exist,
-  neither bundled nor configured
-- **THEN** that tool does not run at all (never a network rule registry)
-
-#### Scenario: a Windows tool reports a backslash path
-- **WHEN** static analysis reports `.\src\app.py`
-- **THEN** the finding is associated with the canonical diff path `src/app.py`
-
-#### Scenario: static analysis runs on Windows
-- **WHEN** a child analyzer starts under Windows
-- **THEN** it receives the minimal process-critical system variables and temp-
-  rooted user directories without inheriting cloud credentials
-
-### Requirement: Scan-only file texts never reach a prompt
-
-Dependency manifests and lockfiles fetched for scanning SHALL travel in their
-own context channel, separate from reviewed file texts. They MUST NOT enter the
-diff, any prompt, a hint block, or the reflection pass, and they are fetched
-only when a scanner will read them.
-<!-- anchor: engine.scan-manifests -->
-
-#### Scenario: a PR changes a lockfile
-- **WHEN** a reviewed PR changes a lockfile and static analysis is enabled
-- **THEN** the scanner reads it and no model call contains any of its content
-
-#### Scenario: static analysis is off
-- **WHEN** static analysis is disabled
-- **THEN** no dependency manifest is fetched at all
-
-### Requirement: Tool findings ground or post, by mode
-
-Each tool's findings SHALL reach the review by its configured mode: `hint`
-wraps them as untrusted grounding for the lens calls, while `finding` maps them
-onto review findings posted with no model call. Direct-posted findings MUST be
-redacted, MUST carry a `scan:<tool>` category, and MUST be re-anchored, deduped,
-suppressed and rule-filtered like any other finding — but never reflected, since
-there is no model judgement to audit. A direct finding whose anchor matches no
-changed line MUST be dropped and counted in the summary, because the tools read
-whole files and only the diff is under review.
-<!-- anchor: engine.tool-findings -->
-
-#### Scenario: a scanner hits a line the PR changed
-- **WHEN** a `finding`-mode tool reports a credential on a changed line
-- **THEN** the review posts it without any model call, and no raw secret value
-  appears in the finding
-
-#### Scenario: a scanner hits pre-existing code
-- **WHEN** a `finding`-mode tool reports an issue on an unchanged line
-- **THEN** the finding is dropped and the summary states how many were skipped
-
-#### Scenario: a dependency advisory has no line to anchor to
-- **WHEN** a vulnerability scanner reports an advisory against a lockfile the
-  review never anchors against
-- **THEN** the finding is exempt from that drop and renders in the review body
 
 ### Requirement: Profile traces finding flow
 

@@ -13,7 +13,14 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from lgtmaybe.core.models import PRContext, Provider, ReviewFinding, Severity
+from lgtmaybe.core.models import (
+    LinkedWorkItems,
+    PRContext,
+    Provider,
+    ReviewFinding,
+    Severity,
+    WorkItem,
+)
 
 # How far a reported line may drift from the expected line and still count. The
 # engine re-anchors findings to the exact changed line they quote (see
@@ -32,6 +39,10 @@ class ExpectedFinding(BaseModel):
     line: int
     keywords: list[str]  # matches if ANY appears (case-insensitive) in title+body
     severity_at_least: Severity | None = None
+    # The file the finding must sit on. None (most fixtures) matches any file;
+    # a feature-completeness entry names its sibling site, because that finding
+    # is about an unchanged file, and two files can share a line number.
+    path: str | None = None
 
 
 class Fixture(BaseModel):
@@ -45,6 +56,13 @@ class Fixture(BaseModel):
     # unshown file, so a correct reviewer stays silent. A produced finding that
     # matches one of these is a regression (see engine codebase-humility rules).
     forbidden: list[ExpectedFinding] = []
+    # The PR's stated intent, as a gateway would read it from the title and
+    # description. Empty (most fixtures) means no stated intent, so the intent
+    # check does not run, exactly as on a real PR that states nothing.
+    title: str = ""
+    description: str = ""
+    # The issues the PR closes or is part of, as a gateway would read them.
+    work_items: list[WorkItem] = []
     # On-disk corpus that backs this fixture's *unshown* files (a ``repo/`` subdir
     # next to ``diff.txt``). Populated by the loader, not the manifest JSON, so it is
     # excluded from (de)serialisation. When present the harness wires a read-only
@@ -159,11 +177,16 @@ def _near(finding: ReviewFinding, catalogued: list[ExpectedFinding]) -> bool:
     spot the fixture knows about — and so is *adjudicable* for precision — not
     whether it's a correct match.
     """
-    return any(abs(finding.line - c.line) <= _LINE_TOLERANCE for c in catalogued)
+    return any(
+        abs(finding.line - c.line) <= _LINE_TOLERANCE and c.path in (None, finding.path)
+        for c in catalogued
+    )
 
 
 def _matches(finding: ReviewFinding, expected: ExpectedFinding) -> bool:
-    """True if *finding* plausibly reports *expected* (line + keyword + severity)."""
+    """True if *finding* plausibly reports *expected* (path + line + keyword + severity)."""
+    if expected.path is not None and finding.path != expected.path:
+        return False
     if abs(finding.line - expected.line) > _LINE_TOLERANCE:
         return False
     haystack = f"{finding.title} {finding.body}".lower()
@@ -249,7 +272,8 @@ def _eval_ctx(diff: str, manifest: Fixture) -> PRContext:
         # the GitHub gateway fetches — feeding static analysis, context
         # expansion, and boundary padding during an eval run.
         file_contents = {
-            str(p.relative_to(manifest.head_root)): p.read_text(encoding="utf-8")
+            # POSIX keys, as the diff spells paths: `str()` gives `\` on Windows.
+            p.relative_to(manifest.head_root).as_posix(): p.read_text(encoding="utf-8")
             for p in sorted(manifest.head_root.rglob("*"))
             if p.is_file()
         }
@@ -261,6 +285,11 @@ def _eval_ctx(diff: str, manifest: Fixture) -> PRContext:
         repo="eval/eval",
         pr_number=0,
         file_contents=file_contents,
+        title=manifest.title,
+        description=manifest.description,
+        work_items=(
+            LinkedWorkItems(items=tuple(manifest.work_items)) if manifest.work_items else None
+        ),
     )
 
 
@@ -344,8 +373,8 @@ def _add_review_args(ap: argparse.ArgumentParser) -> None:
         "--preset",
         default=None,
         choices=["fast", "full"],
-        help="review preset to run under (fast = 4 grouped calls when the provider can "
-        "overlap work, 3 with one worker; full = one call per lens). Default: the "
+        help="review preset to run under (fast = 4 grouped calls on every provider; "
+        "full = one call per lens). Default: the "
         "production default (fast). Run the same model under both to measure what the "
         "fast grouping trades away.",
     )

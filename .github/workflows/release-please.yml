@@ -31,7 +31,7 @@ jobs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag_name: ${{ steps.rp.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         id: rp
         with:
           config-file: release-please-config.json
@@ -44,11 +44,11 @@ jobs:
       # `uv lock` is the only correct fix: uv.lock holds a `version` key per
       # dependency, so a text/TOML updater aimed at it could rewrite the wrong
       # one — and silently no-ops if its path stops matching.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: ${{ steps.rp.outputs.pr }}
         with:
           ref: ${{ fromJSON(steps.rp.outputs.pr).headBranchName }}
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: ${{ steps.rp.outputs.pr }}
         with:
           python-version: "3.12"
@@ -62,6 +62,36 @@ jobs:
           git commit -m "chore: sync uv.lock with the version bump" -- uv.lock
           git push
 
+  # Thank the people behind each release. release-please writes the notes from
+  # conventional commits, which carry no author; GitHub's generate-notes API
+  # knows who opened each PR, so ask it and append a Contributors section to
+  # the release (never to CHANGELOG.md, which the docs' What's New list parses).
+  # Nothing depends on this job: if it fails, the run shows red and every
+  # publish job still goes ahead.
+  contributors:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # edit the release notes
+    steps:
+      # Pinned, like homebrew.yml's token-bearing checkout: this job writes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # every tag, to find the previous release's
+      - name: Append contributors to the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          prev=$(git tag --list 'lgtmaybe-v*' --sort=-v:refname | grep -vxF "$TAG" | head -n 1)
+          args=(-f tag_name="$TAG")
+          if [ -n "$prev" ]; then args+=(-f previous_tag_name="$prev"); fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" "${args[@]}" --jq .body > generated.md
+          gh release view "$TAG" --json body --jq .body > current.md
+          python3 scripts/release_contributors.py generated.md current.md > notes.md
+          gh release edit "$TAG" --notes-file notes.md
+
   # PyPI publish — inline (top-level) so OIDC trusted publishing matches the
   # `release-please.yml` publisher. Runs on a fresh release or a manual dispatch.
   pypi:
@@ -72,17 +102,17 @@ jobs:
     permissions:
       id-token: write # trusted publishing — no PyPI token in secrets
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag || needs.release-please.outputs.tag_name }}
       - name: Install uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
       - name: Build sdist + wheel
         run: uv build
       - name: Publish to PyPI (OIDC trusted publishing)
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
   # GHCR image + floating major tag — fine as a reusable workflow (no OIDC
   # trusted-publishing constraint; uses GITHUB_TOKEN).
@@ -102,9 +132,8 @@ jobs:
   # GITHUB_TOKEN. The formula installs from PyPI wheels (no
   # `update-python-resources`, so no 24h PyPI cooldown) and publishes
   # immediately; homebrew.yml's daily schedule is only a safety net.
-  # Needs `pypi`, not just release-please: the install gate pip-installs the
-  # exact release version from PyPI, so racing the publisher fails the gate
-  # with "No matching distribution found" whenever brew's setup finishes first.
+  # Needs `pypi`, not just release-please: the formula names the release's sdist
+  # and wheel by their PyPI URLs, which don't exist until they are uploaded.
   # A failed PyPI publish skips this job entirely — a formula whose wheels
   # aren't downloadable must not reach the tap.
   homebrew:

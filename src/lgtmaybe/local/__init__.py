@@ -7,14 +7,16 @@ current branch (or working tree) with no GitHub involvement at all.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from lgtmaybe.core.diff import is_reviewable, is_scannable_manifest
 from lgtmaybe.core.diffparse import split_by_file
 from lgtmaybe.core.models import PRContext
+from lgtmaybe.engine.worktree import worktree_file_fetcher
 
 # `git diff` over a large working tree (or a repo whose objects are cold) can
 # take a while; the timeout only caps a hung git, never a slow one.
@@ -27,6 +29,37 @@ _TIMEOUT = 120
 # silently dropped from the review. We already decode git's output as UTF-8, so
 # turning the quoting off gives us the real bytes.
 _QUOTE_PATH_OFF = ("-c", "core.quotePath=false")
+
+# The patch parser reads plain `a/<path> b/<path>` headers. A user's
+# `diff.noprefix` / `diff.mnemonicPrefix`, `color.diff=always` or `diff.external`
+# reshapes that output, which used to leave `changed_files` empty and every
+# finding unanchored — so every `git diff` we run pins the format explicitly.
+# A `diff.<driver>.textconv` filter rewrites the hunk lines themselves.
+_DIFF_FORMAT = (
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+)
+
+# Names `git cat-file --batch` would not read as one path in the commit. It takes one
+# name per line, and Git 2.47 reads `<commit>:x-g1a2b3c4` as `git describe` output,
+# which names any object in the repository by four or more digits of its hash.
+_NOT_ONE_PATH = re.compile(r"[\n\r\0]|-g[0-9a-fA-F]{4,}(?:[\^~].*)?$")
+
+# The longest path worth asking git for: Linux opens none longer.
+_MAX_PATH = 4096
+
+
+class LocalGitError(Exception):
+    """A git command hung past ``_TIMEOUT`` seconds.
+
+    Deliberately not a ValueError: this module's ``except ValueError``
+    fallbacks (repo root, branch, default base) degrade on a git *failure*
+    and must never swallow a hung git. The CLI layer converts it into a
+    clean ClickException for the user.
+    """
 
 
 def local_pr_context(
@@ -52,7 +85,8 @@ def local_pr_context(
     Commit subjects between the base and HEAD are collected in branch and
     working mode (the stated intent for the intent lens); uncommitted edits are
     not described by any commit, so ``uncommitted`` mode collects none. Raises
-    ValueError when git is missing or this is not a git repository.
+    ValueError when git is missing, this is not a git repository, or ``base``
+    names a ref git cannot resolve, and LocalGitError when a git command hangs.
     """
     if working and uncommitted:
         raise ValueError("--working and --uncommitted are mutually exclusive")
@@ -70,19 +104,16 @@ def local_pr_context(
         base_sha = head_sha  # base and head are both HEAD — resolved once above
         commit_messages: list[str] = []
     else:
-        base_ref = base or _default_base(cwd)
+        _, commit = _resolve_base(cwd, base)
+        base_sha = commit or head_sha
+        commit_messages = _commit_subjects(cwd, base_sha)
         if working:
-            merge_base = _git(cwd, "merge-base", base_ref, "HEAD").strip()
-            spec = merge_base
-            base_sha = merge_base
+            base_sha = _git(cwd, "merge-base", base_sha, "HEAD").strip()
+            spec = base_sha
         else:
-            spec = f"{base_ref}...HEAD"
-            base_sha = _git(cwd, "rev-parse", base_ref).strip()
-        # Commit names are the local stated intent — the CLI counterpart to a PR
-        # title — feeding the intent lens. Empty when HEAD sits on the base.
-        commit_messages = _commit_subjects(cwd, base_ref)
+            spec = f"{base_sha}...HEAD"
 
-    diff = _git(cwd, "diff", spec)
+    diff = _git(cwd, "diff", *_DIFF_FORMAT, spec)
     changed_files = [path for path, _patch in split_by_file(diff, []) if path != "unknown"]
 
     # `git diff` only ever reports content git already tracks, so a file you
@@ -95,10 +126,12 @@ def local_pr_context(
             diff += _untracked_patches(cwd, untracked)
             changed_files += untracked
 
-    # Working-tree text for the changed files. Static analysis has never run on
-    # the local CLI because nothing populated these; the reader is the same
-    # traversal-guarded one reflection already uses.
-    read = local_file_reader(cwd)
+    # Head text for the changed files. Branch mode reviews base...HEAD, so its
+    # text is HEAD's blob: reading the working tree instead would mix
+    # uncommitted edits into the context expansion and every anchor, garbling
+    # the code the model sees. --working/--uncommitted review the worktree, so
+    # they keep the traversal-guarded working-tree reader reflection uses.
+    read = local_file_reader(cwd) if working or uncommitted else local_head_file_reader(cwd)
     file_contents: dict[str, str] = {}
     scan_contents: dict[str, str] = {}
     for path in changed_files:
@@ -132,7 +165,9 @@ def local_file_reader(cwd: Path | None = None) -> Callable[[str], str | None]:
     safe to read directly, no untrusted PR content), or None when the file is
     missing or unreadable. Lets the local CLI resolve a deferred reflection verdict
     the same way the GitHub gateway does, and finally gives local reviews grounding
-    content. Paths that escape the repo root are refused.
+    content. Paths that escape the repo root are refused, and so are git metadata
+    and files git ignores (see ``engine.worktree``): a model steered by the diff
+    chooses some of these paths, and the branch under review can commit a symlink.
 
     ``cwd`` is the root to resolve against, used verbatim — the eval harness
     points it at a fixture corpus that is not a repo of its own. Omitting it
@@ -140,15 +175,87 @@ def local_file_reader(cwd: Path | None = None) -> Callable[[str], str | None]:
     process's directory: the paths handed to the reader are repo-relative,
     because that is what git reports wherever it runs.
     """
+    fetch = worktree_file_fetcher(Path(cwd) if cwd is not None else local_repo_root())
+
+    def read(path: str) -> str | None:
+        try:
+            return fetch(path)
+        except ValueError:
+            return None  # an embedded null byte in a model-named path: unreadable
+
+    return read
+
+
+def local_head_file_reader(cwd: Path | None = None) -> Callable[[str], str | None]:
+    """A HEAD-blob file reader: the text at HEAD, not the working tree's.
+
+    Same interface as ``local_file_reader``, but the blob comes from
+    ``git show HEAD:<path>``, so branch mode serves the exact text its
+    ``base...HEAD`` diff describes. A path HEAD does not hold (a file the
+    branch deletes, an untracked one) reads as None, like a missing file.
+    Paths that escape the root are refused: git resolves ``HEAD:../x``
+    against its own cwd, so without the guard a subdirectory cwd would let
+    a climbing path reach a blob.
+    """
     root = (Path(cwd) if cwd is not None else local_repo_root()).resolve()
 
     def read(path: str) -> str | None:
         try:
             target = (root / path).resolve()
             target.relative_to(root)  # refuse paths that climb out of the repo
-            return target.read_text(encoding="utf-8", errors="replace")
+            return _git(cwd, "show", f"HEAD:{path}")
         except (OSError, ValueError):
             return None
+
+    return read
+
+
+def local_commit_file_reader(commit: str, cwd: Path | None = None) -> Callable[[str], str | None]:
+    """A reader for the files a branch review asks for, as they are at *commit*.
+
+    The diff and head text of a branch review are committed code, so an
+    uncommitted edit, or a commit made while the model is answering, must not
+    be shown beside them. Only the commit is read: an ignored file, an untracked
+    file or git metadata is never in it, and a committed symlink is followed
+    only to another path in it.
+
+    Git keeps a submodule's files in a repository of their own. They are read
+    there, at the commit that *commit* records for the submodule.
+    """
+    root = (Path(cwd) if cwd is not None else local_repo_root()).resolve()
+
+    def read(path: str) -> str | None:
+        name = Path(path).as_posix()
+        if len(name) > _MAX_PATH or _NOT_ONE_PATH.search(name):
+            return None
+        folders = [parent.as_posix() for parent in PurePosixPath(name).parents][:-1]
+        try:
+            blob = _git(
+                root,
+                "cat-file",
+                "--batch=%(objecttype)",
+                "--follow-symlinks",
+                stdin=f"{commit}:{name}\n",
+            )
+            if blob.startswith("blob\n"):
+                return blob.removeprefix("blob\n").removesuffix("\n")
+            if not folders:
+                return None
+            entries = _git(
+                root, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", commit, "--", *folders
+            )
+        except (OSError, ValueError, LocalGitError):
+            return None
+        for entry in entries.split("\0"):
+            details, _, folder = entry.partition("\t")
+            # Listing a folder also lists its neighbours, so match the path too.
+            if not details.startswith("160000 ") or folder not in folders:
+                continue
+            submodule = root / folder
+            if not os.path.exists(submodule / ".git"):
+                return None  # not checked out: git would answer from the repository around it
+            return local_commit_file_reader(details.split()[2], submodule)(name[len(folder) + 1 :])
+        return None
 
     return read
 
@@ -195,12 +302,18 @@ def _untracked_patches(cwd: Path | None, paths: list[str]) -> str:
     for path in paths:
         try:
             result = subprocess.run(
-                ["git", *_QUOTE_PATH_OFF, "diff", "--no-index", "--", "/dev/null", path],
+                [
+                    "git",
+                    *_QUOTE_PATH_OFF,
+                    "diff",
+                    *_DIFF_FORMAT,
+                    "--no-index",
+                    "--",
+                    "/dev/null",
+                    path,
+                ],
                 cwd=cwd,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=_TIMEOUT,
             )
         except (FileNotFoundError, subprocess.SubprocessError):
@@ -208,28 +321,41 @@ def _untracked_patches(cwd: Path | None, paths: list[str]) -> str:
         # 0 = identical (an empty file), 1 = differs. Anything else is a real
         # git failure on this one path; skip it rather than lose the review.
         if result.returncode in (0, 1) and result.stdout:
-            patches.append(result.stdout)
+            patches.append(_decode(result.stdout))
     return "".join(patches)
 
 
-def _git(cwd: Path | None, *args: str) -> str:
-    """Run a git command and return stdout; raise ValueError on failure."""
+def _decode(output: bytes) -> str:
+    """Git output as text, with only real line ends normalised.
+
+    ``text=True`` would also turn a lone carriage return into a newline. Content
+    could then put ``diff --git`` at the start of a line and pass for a header.
+    """
+    return output.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def _git(cwd: Path | None, *args: str, stdin: str | None = None) -> str:
+    """Run a git command and return stdout.
+
+    Raises ValueError when git fails (not installed, non-zero exit) and
+    LocalGitError when it hangs past ``_TIMEOUT`` seconds.
+    """
     try:
         result = subprocess.run(
             ["git", *_QUOTE_PATH_OFF, *args],
             cwd=cwd,
             check=True,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            input=None if stdin is None else stdin.encode(),
             timeout=_TIMEOUT,
         )
     except FileNotFoundError as exc:
         raise ValueError("git is not installed or not on PATH") from exc
     except subprocess.CalledProcessError as exc:
-        raise ValueError(f"git {' '.join(args)} failed: {exc.stderr.strip()}") from exc
-    return result.stdout
+        raise ValueError(f"git {' '.join(args)} failed: {_decode(exc.stderr).strip()}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LocalGitError(f"git {' '.join(args)} timed out after {_TIMEOUT}s") from exc
+    return _decode(result.stdout)
 
 
 def _ensure_repo(cwd: Path | None) -> Path:
@@ -260,7 +386,7 @@ def _commit_subjects(cwd: Path | None, base_ref: str) -> list[str]:
     return [line for line in log.splitlines() if line.strip()]
 
 
-def _default_base(cwd: Path | None) -> str:
+def default_base(cwd: Path | None) -> str:
     """The remote primary branch, falling back through local names.
 
     ``origin/HEAD`` is only set by a normal clone of a non-empty repo; after
@@ -269,22 +395,29 @@ def _default_base(cwd: Path | None) -> str:
     main. So prefer the remote-tracking refs before any local branch, and end
     at HEAD (an empty comparison) rather than failing.
     """
-    try:
-        return _git(cwd, "rev-parse", "--abbrev-ref", "origin/HEAD").strip()
-    except ValueError:
-        pass
-    for candidate in ("origin/main", "origin/master", "main", "master"):
-        if _ref_exists(cwd, candidate):
-            return candidate
-    return "HEAD"
+    ref, _ = _resolve_base(cwd, None)
+    if ref == "origin/HEAD":
+        return _git(cwd, "rev-parse", "--abbrev-ref", ref).strip()
+    return ref
 
 
-def _ref_exists(cwd: Path | None, ref: str) -> bool:
-    try:
-        _git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-    except ValueError:
-        return False
-    return True
+def _resolve_base(cwd: Path | None, base: str | None) -> tuple[str, str | None]:
+    """Resolve the base once. A missing default uses the caller's existing HEAD commit."""
+    refs = (base,) if base else ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+    for ref in refs:
+        try:
+            sha = _git(
+                cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"
+            )
+        except ValueError:
+            continue
+        return ref, sha.strip()
+    if not base:
+        return "HEAD", None
+    raise ValueError(
+        f"base ref {base!r} not found; check the name, or run `git fetch` "
+        "and name the remote branch (e.g. --base origin/main)"
+    )
 
 
 def _repo_name(cwd: Path | None) -> str:

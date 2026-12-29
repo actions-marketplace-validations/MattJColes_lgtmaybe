@@ -12,15 +12,17 @@ from __future__ import annotations
 
 import pytest
 
-from lgtmaybe.cli import resolve_auto_incremental, run_review
+from lgtmaybe.cli import resolve_auto_incremental
 from lgtmaybe.core.models import (
     ActiveFinding,
     PRContext,
     ProviderResult,
     ReviewConfig,
     ReviewFinding,
+    ReviewSubmission,
     Severity,
 )
+from lgtmaybe.review import run_review
 from tests.conftest import make_cfg
 from tests.fakes import FakeGitHub, FakeProvider
 
@@ -58,7 +60,11 @@ class RecordingEngine:
 
 
 class IncrementalFakeGitHub(FakeGitHub):
-    """FakeGitHub with the incremental adapter methods, recording calls."""
+    """FakeGitHub with the incremental adapter methods, recording calls.
+
+    ``marked_reviewed`` and ``scopes`` read the completed head and incremental
+    scope off each posted submission (they were setter calls before #833).
+    """
 
     def __init__(
         self,
@@ -75,6 +81,10 @@ class IncrementalFakeGitHub(FakeGitHub):
         self.scopes: list[set[str] | None] = []
         self.last_completed_calls: list[bool] = []
 
+    def last_reviewed_sha(self) -> str | None:
+        # A completed head was reviewed first, so the two agree in these fakes.
+        return self._last_sha
+
     def last_completed_sha(self, *, diagram_required: bool) -> str | None:
         self.last_completed_calls.append(diagram_required)
         return self._last_sha
@@ -83,11 +93,44 @@ class IncrementalFakeGitHub(FakeGitHub):
         self.compare_calls.append((base_sha, head_sha))
         return self._compare_result
 
-    def mark_reviewed(self, head_sha: str | None) -> None:
-        self.marked_reviewed.append(head_sha)
+    def post_review(self, submission: ReviewSubmission) -> None:
+        self.marked_reviewed.append(submission.completed_sha)
+        if submission.incremental_scope is not None:
+            self.scopes.append(set(submission.incremental_scope))
+        super().post_review(submission)
 
-    def set_incremental_scope(self, paths: set[str] | None) -> None:
-        self.scopes.append(paths)
+    def count_open_finding_threads(self) -> int:
+        # Completes SupportsThreadResolution (with FakeGitHub.reply_in_thread)
+        # for the hybrid fakes below, which add the validation pair.
+        return 0
+
+
+def test_a_partial_incremental_gateway_gets_a_full_review() -> None:
+    """The group is all-or-nothing: half of an incremental review is worse than none.
+
+    A watermark without a compare API cannot name an increment, so the gateway
+    is not incremental at all and the run reviews the whole change.
+    """
+
+    class PartialGitHub(FakeGitHub):
+        def __init__(self) -> None:
+            super().__init__(CTX)
+            self.completed_reads = 0
+
+        def last_reviewed_sha(self) -> str | None:
+            return "head1111"
+
+        def last_completed_sha(self, *, diagram_required: bool) -> str | None:
+            self.completed_reads += 1
+            return "head1111"
+
+    github = PartialGitHub()
+    engine = RecordingEngine()
+
+    run_review(github=github, engine=engine, cfg=make_cfg(incremental=True), dry_run=False)
+
+    assert engine.reviewed_ctxs[0].diff == FULL_DIFF
+    assert github.completed_reads == 0
 
 
 def test_incremental_reviews_only_the_increment() -> None:
@@ -196,16 +239,12 @@ def test_incremental_validates_prior_findings_and_allows_only_fixed_resolution()
     class HybridGitHub(IncrementalFakeGitHub):
         def __init__(self) -> None:
             super().__init__(CTX, last_sha="head1111", compare_result=INC_DIFF)
-            self.fixed_thread_ids: list[set[str]] = []
 
         def list_active_findings(self) -> list[ActiveFinding]:
             return [
                 ActiveFinding(thread_id="FIXED", path="src/app.py", body="old bug", outdated=True),
                 ActiveFinding(thread_id="OPEN", path="src/other.py", body="still broken"),
             ]
-
-        def set_validated_fixed_threads(self, thread_ids: set[str]) -> None:
-            self.fixed_thread_ids.append(thread_ids)
 
     provider = FakeProvider(
         result=ProviderResult(
@@ -230,7 +269,7 @@ def test_incremental_validates_prior_findings_and_allows_only_fixed_resolution()
     )
 
     assert findings == []
-    assert github.fixed_thread_ids == [{"FIXED"}]
+    assert [s.validated_fixed_threads for s in github.submissions] == [{"FIXED"}]
     assert "1 fixed" in summary
     assert "1 still open" in summary
 
@@ -239,13 +278,9 @@ def test_model_fixed_verdict_needs_an_outdated_thread() -> None:
     class HybridGitHub(IncrementalFakeGitHub):
         def __init__(self) -> None:
             super().__init__(CTX, last_sha="head1111", compare_result=INC_DIFF)
-            self.fixed_thread_ids: set[str] | None = None
 
         def list_active_findings(self) -> list[ActiveFinding]:
             return [ActiveFinding(thread_id="T1", path="src/app.py", body="old bug")]
-
-        def set_validated_fixed_threads(self, thread_ids: set[str]) -> None:
-            self.fixed_thread_ids = thread_ids
 
     provider = FakeProvider(
         result=ProviderResult(
@@ -264,7 +299,7 @@ def test_model_fixed_verdict_needs_an_outdated_thread() -> None:
         provider=provider,
     )
 
-    assert github.fixed_thread_ids == set()
+    assert [s.validated_fixed_threads for s in github.submissions] == [set()]
     assert "1 uncertain" in summary
 
 
@@ -272,13 +307,9 @@ def test_followup_validation_unavailable_resolves_nothing() -> None:
     class HybridGitHub(IncrementalFakeGitHub):
         def __init__(self) -> None:
             super().__init__(CTX, last_sha="head1111", compare_result=INC_DIFF)
-            self.fixed_thread_ids: set[str] | None = None
 
         def list_active_findings(self) -> list[ActiveFinding]:
             raise RuntimeError("GitHub lookup failed")
-
-        def set_validated_fixed_threads(self, thread_ids: set[str]) -> None:
-            self.fixed_thread_ids = thread_ids
 
     github = HybridGitHub()
 
@@ -290,14 +321,17 @@ def test_followup_validation_unavailable_resolves_nothing() -> None:
         provider=FakeProvider(),
     )
 
-    assert github.fixed_thread_ids == set()
+    assert [s.validated_fixed_threads for s in github.submissions] == [set()]
     assert "remain open" in summary
 
 
 def test_full_review_does_not_run_followup_validation() -> None:
     class HybridGitHub(IncrementalFakeGitHub):
+        reads = 0
+
         def list_active_findings(self) -> list[ActiveFinding]:
-            raise AssertionError("full review must not read active findings")
+            self.reads += 1
+            return []
 
     github = HybridGitHub(CTX, last_sha="head1111", compare_result=INC_DIFF)
 
@@ -308,6 +342,8 @@ def test_full_review_does_not_run_followup_validation() -> None:
         dry_run=False,
         provider=FakeProvider(),
     )
+
+    assert github.reads == 0
 
 
 def test_incomplete_review_does_not_advance_the_watermark() -> None:
@@ -348,6 +384,20 @@ def test_auto_resolves_off_for_opened_event() -> None:
     assert resolved.incremental is False
 
 
+def test_event_action_reads_gitea_synchronized_as_synchronize() -> None:
+    """Gitea Actions writes a push to the PR as ``synchronized`` (its
+    ``api.HookIssueSynchronized``) into the event payload, where GitHub writes
+    ``synchronize``. Both are the same event, so both read as one action."""
+    from lgtmaybe.cli import pr_event_action
+
+    assert pr_event_action({"action": "synchronized"}) == "synchronize"
+    assert pr_event_action({"action": "synchronize"}) == "synchronize"
+    assert pr_event_action({"action": "opened"}) == "opened"
+    assert pr_event_action({"action": "reopened"}) == "reopened"
+    assert pr_event_action({}) == ""
+    assert pr_event_action({"action": None}) == ""
+
+
 def test_explicit_config_wins_over_auto() -> None:
     on = resolve_auto_incremental(make_cfg(incremental=True), event_action="opened")
     assert on.incremental is True
@@ -363,8 +413,8 @@ def test_explicit_config_wins_over_auto() -> None:
 def test_run_describe_posts_via_the_idempotent_upsert() -> None:
     import json as _json
 
-    from lgtmaybe.cli import run_describe
     from lgtmaybe.core.models import ProviderResult
+    from lgtmaybe.review import run_describe
     from tests.fakes import FakeGitHub, FakeProvider
 
     github = FakeGitHub()
@@ -396,11 +446,25 @@ def test_auto_diagram_on_pr_change_events_when_enabled() -> None:
     assert should_auto_diagram(make_cfg(auto_diagram=False), event_action="reopened") is False
 
 
+def test_an_edit_refreshes_the_overview_only_as_a_retarget() -> None:
+    """The retarget rule travels with the gate, not with each caller: an
+    ``edited`` that is not a retarget (a title change) never refreshes it."""
+    from lgtmaybe.cli import should_auto_diagram
+
+    on = make_cfg(auto_diagram=True)
+    assert should_auto_diagram(on, event_action="edited") is False
+    assert should_auto_diagram(on, event_action="edited", retargeted=True) is True
+    assert (
+        should_auto_diagram(make_cfg(auto_diagram=False), event_action="edited", retargeted=True)
+        is False
+    )
+
+
 def test_run_diagram_posts_via_the_idempotent_upsert() -> None:
     import json as _json
 
-    from lgtmaybe.cli import run_diagram
     from lgtmaybe.core.models import ProviderResult
+    from lgtmaybe.review import run_diagram
     from tests.fakes import FakeGitHub, FakeProvider
 
     github = FakeGitHub()
@@ -420,7 +484,7 @@ def test_run_diagram_posts_via_the_idempotent_upsert() -> None:
             "notes": "",
         }
     )
-    from lgtmaybe.core.models import DescribeResult, DiagramResult, HighImpactResult
+    from lgtmaybe.core.schemas import DescribeResult, DiagramResult, HighImpactResult
 
     # Routed by schema: one canned result would feed the diagram payload to the
     # describe call too, whose lenient "has a title" predicate accepts it.
@@ -452,8 +516,8 @@ def test_run_diagram_falls_back_to_issue_comment_without_upsert() -> None:
     """A gateway lacking post_diagram_comment still gets the body via a plain comment."""
     import json as _json
 
-    from lgtmaybe.cli import run_diagram
     from lgtmaybe.core.models import PRContext, ProviderResult
+    from lgtmaybe.review import run_diagram
 
     class PlainGateway:
         def __init__(self) -> None:
@@ -469,7 +533,7 @@ def test_run_diagram_falls_back_to_issue_comment_without_upsert() -> None:
                 pr_number=1,
             )
 
-        def post_review(self, findings, summary, diff=None) -> None:  # pragma: no cover - unused
+        def post_review(self, submission: ReviewSubmission) -> None:  # pragma: no cover - unused
             pass
 
         def post_issue_comment(self, body: str) -> None:
@@ -505,8 +569,8 @@ def test_run_diagram_falls_back_to_issue_comment_without_upsert() -> None:
 def test_required_diagram_fails_without_a_completion_aware_gateway() -> None:
     import json as _json
 
-    from lgtmaybe.cli import run_diagram
     from lgtmaybe.core.models import PRContext, ProviderResult
+    from lgtmaybe.review import run_diagram
 
     class PlainGateway:
         def get_pr_context(self) -> PRContext:
@@ -519,7 +583,7 @@ def test_required_diagram_fails_without_a_completion_aware_gateway() -> None:
                 pr_number=1,
             )
 
-        def post_review(self, findings, summary, diff=None) -> None:  # pragma: no cover
+        def post_review(self, submission: ReviewSubmission) -> None:  # pragma: no cover
             pass
 
         def post_issue_comment(self, body: str) -> None:  # pragma: no cover
@@ -544,10 +608,12 @@ def test_required_diagram_fails_without_a_completion_aware_gateway() -> None:
 
 
 def test_manual_diagram_fails_when_the_gateway_cannot_post() -> None:
+    """Without the upsert, the diagram rides the required plain comment, and a
+    failure to post it propagates: a diagram asked for must not vanish."""
     import json as _json
 
-    from lgtmaybe.cli import run_diagram
     from lgtmaybe.core.models import PRContext, ProviderResult
+    from lgtmaybe.review import run_diagram
 
     class ReadOnlyGateway:
         def get_pr_context(self) -> PRContext:
@@ -560,8 +626,11 @@ def test_manual_diagram_fails_when_the_gateway_cannot_post() -> None:
                 pr_number=1,
             )
 
-        def post_review(self, findings, summary, diff=None) -> None:  # pragma: no cover
+        def post_review(self, submission: ReviewSubmission) -> None:  # pragma: no cover
             pass
+
+        def post_issue_comment(self, body: str) -> None:
+            raise RuntimeError("the gateway cannot post a diagram")
 
     structured = _json.dumps({"title": "Change map", "nodes": [], "edges": [], "notes": ""})
 
@@ -606,9 +675,125 @@ def test_pr_labels_off_by_default() -> None:
     assert github.labels == []
 
 
-def test_pr_labels_skipped_on_dry_run_and_plain_gateway() -> None:
-    github = FakeGitHub(CTX)  # no apply_pr_labels — must not crash
+def test_pr_labels_skipped_on_plain_gateway() -> None:
+    github = FakeGitHub(CTX)
+    run_review(github=github, engine=RecordingEngine(), cfg=make_cfg(pr_labels=True), dry_run=False)
+
+    assert len(github.posted) == 1
+
+
+def test_pr_labels_skipped_on_dry_run() -> None:
+    github = LabelFakeGitHub(CTX)
+    run_review(github=github, engine=RecordingEngine(), cfg=make_cfg(pr_labels=True), dry_run=True)
+
+    assert github.labels == []
+
+
+# ---------------------------------------------------------------------------
+# A rebase that leaves the PR's diff unchanged (a stacked PR whose parent
+# merged) is not a new change to review.
+# ---------------------------------------------------------------------------
+
+
+class FingerprintFakeGitHub(IncrementalFakeGitHub):
+    """Adds the diff-fingerprint pair the GitHub gateway offers."""
+
+    def __init__(
+        self,
+        ctx: PRContext | None = None,
+        *,
+        reviewed_sha: str | None = None,
+        reviewed_diff: str | None = None,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(ctx, **kwargs)  # type: ignore[arg-type]
+        self._reviewed_sha = reviewed_sha
+        self._reviewed_diff = reviewed_diff
+
+    def last_reviewed_sha(self) -> str | None:
+        return self._reviewed_sha
+
+    def last_reviewed_diff(self) -> str | None:
+        return self._reviewed_diff
+
+
+def _rebased(diff: str) -> str:
+    return diff.replace("@@ -1 +1,2 @@", "@@ -7 +7,2 @@")
+
+
+def test_a_rebase_that_leaves_the_diff_unchanged_is_a_no_op() -> None:
+    from lgtmaybe.core.diff import diff_fingerprint
+
+    github = FingerprintFakeGitHub(
+        CTX,
+        last_sha="head1111",
+        reviewed_sha="head1111",
+        reviewed_diff=diff_fingerprint(_rebased(FULL_DIFF)),
+        compare_result=None,  # a rebase never compares as "ahead"
+    )
     engine = RecordingEngine()
 
-    run_review(github=github, engine=engine, cfg=make_cfg(pr_labels=True), dry_run=False)
-    run_review(github=github, engine=engine, cfg=make_cfg(pr_labels=True), dry_run=True)
+    findings, summary = run_review(
+        github=github, engine=engine, cfg=make_cfg(incremental=True), dry_run=False
+    )
+
+    assert findings == []
+    assert engine.reviewed_ctxs == []
+    assert github.posted == []
+    assert "diff is unchanged" in summary
+    assert "head111" in summary
+
+
+def test_a_rebase_that_changes_the_diff_is_reviewed() -> None:
+    github = FingerprintFakeGitHub(
+        CTX,
+        last_sha="head1111",
+        reviewed_sha="head1111",
+        reviewed_diff="0" * 16,
+        compare_result=None,
+    )
+    engine = RecordingEngine()
+
+    run_review(github=github, engine=engine, cfg=make_cfg(incremental=True), dry_run=False)
+
+    assert engine.reviewed_ctxs[0].diff == FULL_DIFF
+
+
+def test_a_fingerprint_from_an_unfinished_head_never_skips() -> None:
+    """With a diagram required, the last COMPLETED head can be older than the
+    last reviewed one. The fingerprint belongs to the reviewed head, so it says
+    nothing about whether the completed one's diff matches."""
+    from lgtmaybe.core.diff import diff_fingerprint
+
+    github = FingerprintFakeGitHub(
+        CTX,
+        last_sha="head0000",
+        reviewed_sha="head1111",
+        reviewed_diff=diff_fingerprint(FULL_DIFF),
+        compare_result=None,
+    )
+    engine = RecordingEngine()
+
+    run_review(github=github, engine=engine, cfg=make_cfg(incremental=True), dry_run=False)
+
+    assert engine.reviewed_ctxs[0].diff == FULL_DIFF
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_a_review_stamps_the_whole_pr_diff_fingerprint(complete: bool) -> None:
+    """Stamped from the FULL diff, never the increment, and only on a run that
+    completes the head (the same rule as the watermark)."""
+    from lgtmaybe.cli import INCOMPLETE_MARKER
+    from lgtmaybe.core.diff import diff_fingerprint
+
+    github = FingerprintFakeGitHub(
+        CTX, last_sha="head1111", reviewed_sha="head1111", compare_result=INC_DIFF
+    )
+    summary = "summary" if complete else f"summary\n{INCOMPLETE_MARKER}"
+    engine = RecordingEngine(summary=summary)
+
+    run_review(github=github, engine=engine, cfg=make_cfg(incremental=True), dry_run=False)
+
+    assert [s.diff_fingerprint for s in github.submissions] == [
+        diff_fingerprint(FULL_DIFF) if complete else None
+    ]

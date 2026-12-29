@@ -11,10 +11,12 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from pathlib import Path
 
 import pytest
 
 from evals import run as run_mod
+from evals.scorer import _eval_ctx, score_fixture
 from lgtmaybe.core.diff import is_reviewable
 from lgtmaybe.core.diffparse import changed_line_index, split_by_file
 from lgtmaybe.core.models import (
@@ -41,6 +43,11 @@ _FP_FIXTURES = [
     "cloud-semantics",
     "test-harness",
     "unshown-code-fp",
+    "counter-advice",
+    "mid-file-grounding",
+    "js-sort-mapped",
+    "js-large-array-spread",
+    "architecture",
 ]
 
 _VIBE_FILES = {
@@ -66,7 +73,7 @@ def test_all_fixtures_load() -> None:
     assert fixtures, "no fixtures discovered"
     for diff, manifest in fixtures:
         assert diff.strip()
-        assert manifest.expected, f"{manifest.name} has no expected findings"
+        assert manifest.expected or manifest.forbidden, f"{manifest.name} checks nothing"
 
 
 def test_vibe_multifile_spans_all_reviewable_files() -> None:
@@ -205,6 +212,27 @@ def test_fp_fixture_loads_with_expected_and_forbidden(name: str) -> None:
             f"{name}: line {entry.line} ({entry.label!r}) is not a changed line; "
             f"changed lines are {sorted(changed)}"
         )
+
+
+def test_sort_fixture_does_not_reward_a_correct_comparator_with_a_false_diagnosis() -> None:
+    # The original review proposed a comparator but blamed mutation of the caller.
+    diff, manifest = _fixture("js-sort-mapped")
+    assert {path for path, _ in split_by_file(diff, [])} == {
+        "cart.cjs",
+        "cart.test.cjs",
+        "pricing.cjs",
+    }
+    finding = ReviewFinding(
+        path="pricing.cjs",
+        line=7,
+        severity=Severity.high,
+        title="Sort mutates the array in place",
+        body="If the caller reuses the `items` array, its elements will be out of order.",
+        suggestion="prices.sort((a, b) => a - b);",
+    )
+    score = score_fixture(manifest.name, [finding], manifest.expected, forbidden=manifest.forbidden)
+    assert score.matched_count == 0
+    assert score.forbidden_count == 1
 
 
 def test_split_hunks_fixture_is_multi_hunk() -> None:
@@ -355,6 +383,28 @@ def test_a_fixture_plants_test_and_documentation_gaps() -> None:
     assert "docstring" in keywords or "stale" in keywords, "no documentation finding"
 
 
+def test_a_fixture_plants_a_happy_path_only_test() -> None:
+    """The tests lens flags an added test that covers only the success case of a
+    failure branch the diff adds. The fixture must actually plant that shape:
+    the source adds a raise, the added test file exercises the function but never
+    the raise, and the expected line is a changed line in both files, so the
+    finding scores whether it anchors on the untested branch or on the test."""
+    diff, manifest = _fixture("happy-path-tests")
+    files = dict(split_by_file(diff, [manifest.changed_file]))
+    source, test = files["inventory/reserve.py"], files["tests/test_reserve.py"]
+
+    assert "raise OutOfStock" in source
+    assert "def test_" in test and "reserve(" in test
+    assert "OutOfStock" not in test and "pytest.raises" not in test
+
+    (exp,) = manifest.expected
+    keywords = " ".join(k.lower() for k in exp.keywords)
+    assert "happy path" in keywords and "coverage" in keywords
+    for path in files:
+        near = {exp.line - 1, exp.line, exp.line + 1}
+        assert near & _changed_lines(diff, path), f"{path}: expected line not near a change"
+
+
 def test_spec_delivery_fixture_can_score_the_spec_lens() -> None:
     """The spec lens only runs when a committed spec is detected AND matched, so
     this fixture must ship one in its corpus — otherwise the lens is skipped and
@@ -416,6 +466,21 @@ def test_spec_delivery_fixture_actually_drives_the_spec_lens_end_to_end() -> Non
     assert "link-expiry" in prompt
     assert "SHALL set an expiry" in prompt, "requirements.md did not reach the lens"
     assert "1.3 Reject redemption" in prompt, "the ticked-task claims did not reach the lens"
+
+
+def test_spec_assertions_fixture_shows_the_criterion_and_both_checks_to_the_default_lens() -> None:
+    diff, manifest = _fixture("spec-assertions")
+    provider = FakeProvider(findings=[])
+    LLMReviewEngine(provider, workspace_root=manifest.corpus_root).review(
+        _eval_ctx(diff, manifest),
+        ReviewConfig(provider=Provider.ollama, model="llama3"),
+    )
+    prompts = ["\n".join(str(m["content"]) for m in call["messages"]) for call in provider.calls]
+    [spec] = [prompt for prompt in prompts if "===SPEC_START===" in prompt]
+    assert "exactly 30 days" in spec
+    assert "timedelta(weeks=4)" in spec
+    assert "assert renew(member).expiry > member.expiry" in spec
+    assert 'assert renew(member).plan == "pro"' in spec
 
 
 def test_spec_delivery_corpus_refutes_its_forbidden_traps() -> None:
@@ -645,8 +710,623 @@ def test_eval_ctx_loads_head_files_as_file_contents() -> None:
     assert "yaml.load" in ctx.file_contents["report.py"]
 
 
+def test_eval_ctx_keys_nested_head_files_by_their_posix_diff_path() -> None:
+    """Keys match the diff's `/` paths on every OS, or Windows looks up
+    `billing/fees.py` against `billing\\fees.py` and finds no head text."""
+    from evals.scorer import _eval_ctx
+
+    diff, manifest = _fixture("related-tests")
+    ctx = _eval_ctx(diff, manifest)
+
+    assert set(ctx.file_contents) == {"billing/fees.py"}
+
+
 def test_eval_ctx_without_head_dir_has_no_file_contents() -> None:
     from evals.scorer import _eval_ctx
 
     diff, manifest = _fixture("badcode")
     assert _eval_ctx(diff, manifest).file_contents == {}
+
+
+def test_counter_advice_plants_a_lean_catch_beside_never_cut_traps() -> None:
+    """Ponytail's first planted finding, set beside the two counter-advice traps a
+    lean lens is tempted by: trust-boundary validation that looks redundant, and an
+    adapter that looks like a pass-through but implements a port. A model that
+    recommends either cut fails the clean bar."""
+    _diff, manifest = _fixture("counter-advice")
+    assert any("fromkeys" in e.keywords for e in manifest.expected)
+    labels = " ".join(f.label for f in manifest.forbidden).lower()
+    assert "trust boundary" in labels
+    assert "implements the blobstore port" in labels
+
+
+def test_architecture_fixture_plants_design_catches_beside_restraint_traps() -> None:
+    """The architecture lens's recall pair (a domain module importing an adapter,
+    an override breaking its shown base contract) sits beside three restraint
+    traps: a seam for a single-caller private helper, a contract claim against a
+    base class only the unshown corpus holds, and a responsibility-placement nit
+    on code that is correct."""
+    diff, manifest = _fixture("architecture")
+    assert diff.startswith("diff --git a/billing/invoice.py")
+    expected = " ".join(e.label for e in manifest.expected).lower()
+    assert "adapter" in expected and "never raises" in expected
+    forbidden = " ".join(f.label for f in manifest.forbidden).lower()
+    assert "one caller" in forbidden and "unshown" in forbidden
+    assert "responsibility" in forbidden
+    assert len(manifest.forbidden) == 3
+    corpus = Path(__file__).parents[2] / "evals/fixtures/architecture/repo/billing"
+    assert (corpus / "rates.py").is_file() and (corpus / "adapters/stripe.py").is_file()
+
+
+def test_clean_change_fixture_plants_only_matter_of_taste_traps() -> None:
+    """Nothing here is wrong, so every finding is noise: this is the fixture that
+    measures whether a lens can stay silent. The tests ride in the diff so a
+    missing-test finding cannot be an honest answer either."""
+    diff, manifest = _fixture("clean-change")
+    assert manifest.expected == []
+    assert len(manifest.forbidden) == 3
+    assert "tests/billing/test_plans.py" in diff
+
+
+# ---------------------------------------------------------------------------
+# related-tests fixture (`--related-tests`)
+# ---------------------------------------------------------------------------
+
+
+def test_related_tests_fixture_keeps_its_test_outside_the_diff() -> None:
+    """A behaviour change whose referencing test still passes but no longer pins
+    it. The test lives in the corpus, never the diff: in the diff it is visible
+    anyway and discovery buys nothing. Structural only (no model)."""
+    diff, manifest = _fixture("related-tests")
+
+    assert manifest.corpus_root is not None and manifest.head_root is not None
+    test = (manifest.corpus_root / "tests" / "test_fees.py").read_text(encoding="utf-8")
+    assert "late_fee(" in test, "the corpus test must reference the changed function"
+    assert "test_fees" not in diff
+    head = (manifest.head_root / "billing" / "fees.py").read_text(encoding="utf-8")
+    added = [line[1:] for line in diff.splitlines() if line.startswith("+") and "+++" not in line]
+    assert all(line in head.splitlines() for line in added), "head/ must match the diff"
+
+    assert manifest.expected and manifest.forbidden
+    changed = _changed_lines(diff, manifest.changed_file)
+    for entry in [*manifest.expected, *manifest.forbidden]:
+        assert entry.keywords, f"{entry.label}: needs keywords to score against"
+        assert entry.line in changed, f"{entry.label}: line {entry.line} is not a changed line"
+
+
+@pytest.mark.skipif(shutil.which("ast-grep") is None, reason="ast-grep binary not installed")
+def test_related_tests_fixture_puts_its_test_in_front_of_the_tests_lens() -> None:
+    """Real ast-grep over the fixture: the changed function is named from head/,
+    found in the corpus's test, and the test's text rides the tests lens."""
+    from lgtmaybe.engine import build_reference_corpus
+
+    diff, manifest = _fixture("related-tests")
+    root = manifest.corpus_root
+    assert root is not None
+    provider = FakeProvider(findings=[])
+    cfg = ReviewConfig(
+        provider=Provider.ollama,
+        model="m",
+        reflect=False,
+        related_tests=True,
+        static_analysis={"enabled": False},
+    )
+
+    LLMReviewEngine(provider, related_tests=build_reference_corpus(lambda: root)).review(
+        run_mod._eval_ctx(diff, manifest), cfg
+    )
+
+    carrying = [
+        call
+        for call in provider.calls
+        if "===TESTS_START===" in str(call["messages"][-1]["content"])
+    ]
+    assert len(carrying) == 1, "only the call judging tests carries the block"
+    block = str(carrying[0]["messages"][-1]["content"])
+    assert "`late_fee` (billing/fees.py) is referenced by 1 test file" in block
+    assert "def test_a_late_invoice_is_charged" in block
+
+
+# ---------------------------------------------------------------------------
+# mid-file-grounding fixture (reflection grounding on the code around a finding)
+# ---------------------------------------------------------------------------
+
+# The input budget the fixture is meant to run at (DEVELOPMENT.md): small enough
+# that the fast preset's grounding cap (a quarter of it) cannot hold the module.
+_MID_FILE_BUDGET = 8_000
+
+
+def _mid_file_head() -> tuple[str, object, str]:
+    diff, manifest = _fixture("mid-file-grounding")
+    assert manifest.head_root is not None and manifest.corpus_root is not None
+    head = (manifest.head_root / "billing" / "ledger.py").read_text(encoding="utf-8")
+    return diff, manifest, head
+
+
+def test_mid_file_grounding_hides_its_evidence_mid_file_and_out_of_the_diff() -> None:
+    """The catch is only provable from code in the same function, outside the
+    diff's three context lines: `amount` became integer cents fourteen lines up.
+    The trap is refuted by `_clean_note`, far down the same file. Structural
+    only (no model): both must stay out of the diff, or the fixture tests nothing.
+    """
+    diff, manifest, head = _mid_file_head()
+    lines = head.splitlines()
+    corpus = (manifest.corpus_root / "billing" / "ledger.py").read_text(encoding="utf-8")
+    assert corpus == head, "the deferral corpus must serve the same head text"
+
+    added = [line[1:] for line in diff.splitlines() if line.startswith("+") and "+++" not in line]
+    assert all(line in lines for line in added), "head/ must match the diff"
+
+    conversion = next(i for i, line in enumerate(lines, 1) if "= to_minor_units(amount)" in line)
+    cleaner = next(i for i, line in enumerate(lines, 1) if line.startswith("def _clean_note"))
+    catch = manifest.expected[0].line
+    assert "GOODWILL_LIMIT" in lines[catch - 1]
+    assert 3 < catch - conversion <= 20, "evidence must sit outside the hunk, inside the function"
+    assert "to_minor_units" not in diff and "_clean_note" not in diff
+    assert cleaner - manifest.forbidden[0].line > 100
+    # Mid-file: far from both ends, so neither half of a head+tail cut keeps it.
+    assert 200 < conversion < len(lines) - 200
+
+
+def _reflect_prompt(provider: FakeProvider) -> str:
+    """The user content of the one reflection call *provider* recorded."""
+    audits = [
+        call
+        for call in provider.calls
+        if str(call["messages"][0]["content"]).startswith("You are a senior code reviewer auditing")
+    ]
+    assert len(audits) == 1, "expected exactly one reflection call"
+    return "\n".join(str(m["content"]) for m in audits[0]["messages"][1:])
+
+
+def test_mid_file_grounding_only_grounding_can_show_the_evidence() -> None:
+    """The A/B the fixture exists for, through the full engine pipeline.
+
+    Context expansion would put the cents conversion into the auditor's diff and
+    hide any difference in grounding, so it is off (``context_lines: 0``). At
+    the fixture's budget the whole module cannot fit the auditor's grounding:
+    the old head+tail cut dropped the function, the excerpt shows it.
+    """
+    from lgtmaybe.engine.compress import count_tokens
+
+    diff, manifest, head = _mid_file_head()
+    assert count_tokens(redact(head)) > _MID_FILE_BUDGET // 4
+    line = manifest.expected[0].line
+    finding = ReviewFinding(
+        path=manifest.changed_file,
+        line=line,
+        severity=Severity.medium,
+        title="goodwill cap compares cents to dollars",
+        body="amount is in cents here, GOODWILL_LIMIT is in dollars",
+        failure_scenario="a 51 cent goodwill refund is rejected as too large",
+        anchor=head.splitlines()[line - 1],
+    )
+    provider = FakeProvider(findings=[finding])
+    cfg = ReviewConfig(
+        provider=Provider.ollama,
+        model="m",
+        max_input_tokens=_MID_FILE_BUDGET,
+        context_lines=0,
+        categories=["correctness"],
+        static_analysis={"enabled": False},
+    )
+
+    LLMReviewEngine(provider).review(run_mod._eval_ctx(diff, manifest), cfg)
+
+    prompt = _reflect_prompt(provider)
+    diff_part = next(
+        str(m["content"])
+        for m in provider.calls[-1]["messages"]
+        if str(m["content"]).startswith("Diff:")
+    )
+    assert "to_minor_units" not in diff_part, "context expansion must not leak the evidence"
+    # Format-free first: the evidence reaches the auditor at all (main's
+    # head+tail cut fails here), then under its real line number.
+    assert "amount = to_minor_units(amount)" in prompt
+    conversion = next(
+        i for i, text in enumerate(head.splitlines(), 1) if "= to_minor_units(amount)" in text
+    )
+    assert f"{conversion} |     amount = to_minor_units(amount)" in prompt
+
+
+class _Scripted:
+    """A provider replaying canned texts in order, recording each call."""
+
+    def __init__(self, texts: list[str]) -> None:
+        self._texts = texts
+        self.calls: list[dict[str, object]] = []
+
+    def complete(self, messages, model, **opts):  # type: ignore[no-untyped-def]
+        text = self._texts[min(len(self.calls), len(self._texts) - 1)]
+        self.calls.append({"messages": messages, "model": model, "opts": opts})
+        return ProviderResult(text=text, input_tokens=1, output_tokens=1)
+
+
+@pytest.mark.skipif(shutil.which("ast-grep") is None, reason="ast-grep binary not installed")
+@pytest.mark.parametrize("need", ["_clean_note", "_record", "billing/ledger.py"])
+def test_mid_file_grounding_deferrals_get_what_fits_and_the_finding_survives(need: str) -> None:
+    """The reviewer's repro: at a 2,000-token fetch budget the 4,400-token file
+    never fits, so asking for a helper in it, or for the file, returned nothing
+    and the deferred finding was dropped. Each now returns what fits."""
+    from lgtmaybe.engine.compress import count_tokens
+
+    diff, manifest, head = _mid_file_head()
+    root = manifest.corpus_root
+    assert root is not None
+    budget = 8_000  # a quarter of it, 2,000 tokens, is the fetch budget
+    assert count_tokens(redact(head)) > budget // 4
+    finding = ReviewFinding(
+        path=manifest.changed_file,
+        line=manifest.forbidden[0].line,
+        severity=Severity.medium,
+        title="reason is written to the ledger unsanitised",
+        body="the note may carry control characters",
+    )
+    provider = _Scripted(
+        [
+            json.dumps({"verdicts": [{"index": 0, "keep": False, "needs": [need]}]}),
+            json.dumps({"verdicts": [{"index": 0, "keep": True}]}),
+        ]
+    )
+    cfg = ReviewConfig(provider=Provider.ollama, model="m", max_input_tokens=budget)
+
+    survivors = reflect_findings(
+        [finding],
+        run_mod._eval_ctx(diff, manifest),
+        cfg,
+        provider,
+        fetch_file=local_file_reader(root),
+        resolve_symbol=build_symbol_resolver(lambda: root),
+    )
+
+    assert len(provider.calls) == 2, "the deferral must reach a recheck"
+    recheck = "\n".join(str(m["content"]) for m in provider.calls[1]["messages"])  # type: ignore[index]
+    assert count_tokens(recheck) <= budget
+    if not need.endswith(".py"):
+        assert f"def {need}(" in recheck
+    assert f"{finding.line} |" in recheck
+    assert len(survivors) == 1
+
+
+# ---------------------------------------------------------------------------
+# incomplete-feature and complete-feature fixtures (the feature-completeness lens)
+# ---------------------------------------------------------------------------
+
+_FEATURE_FIXTURES = ["incomplete-feature", "complete-feature"]
+
+
+@pytest.mark.parametrize("name", _FEATURE_FIXTURES)
+def test_feature_fixtures_anchor_every_entry_on_a_corpus_site(name: str) -> None:
+    """Each entry names the unchanged sibling site it is about and a line of it:
+    the lens reports on that file, never the changed one. head/ matches the diff,
+    and the sites live only in the corpus."""
+    diff, manifest = _fixture(name)
+
+    assert manifest.corpus_root is not None and manifest.head_root is not None
+    head = (manifest.head_root / manifest.changed_file).read_text(encoding="utf-8")
+    added = [line[1:] for line in diff.splitlines() if line.startswith("+") and "+++" not in line]
+    assert all(line in head.splitlines() for line in added), "head/ must match the diff"
+    assert manifest.forbidden
+    for entry in [*manifest.expected, *manifest.forbidden]:
+        assert entry.path is not None and entry.path != manifest.changed_file, entry.label
+        assert entry.path not in diff, f"{entry.label}: a site is never in the diff"
+        site = (manifest.corpus_root / entry.path).read_text(encoding="utf-8")
+        assert 1 <= entry.line <= len(site.splitlines()), entry.label
+        assert entry.keywords, entry.label
+
+
+def test_incomplete_feature_plants_one_gap_and_a_deliberate_subset() -> None:
+    _diff, manifest = _fixture("incomplete-feature")
+
+    assert [e.path for e in manifest.expected] == ["app/factory.py"]
+    assert [e.path for e in manifest.forbidden] == ["app/keys.py"]
+
+
+def test_complete_feature_expects_silence() -> None:
+    """The member is already mapped, the subset is deliberate, and the new
+    dataclass field has a default: every site the lens is shown is a trap."""
+    _diff, manifest = _fixture("complete-feature")
+
+    assert manifest.expected == []
+    assert {e.path for e in manifest.forbidden} == {"app/keys.py", "app/cli.py", "app/factory.py"}
+
+
+@pytest.mark.skipif(shutil.which("ast-grep") is None, reason="ast-grep binary not installed")
+@pytest.mark.parametrize(
+    ("name", "sites", "not_sites"),
+    [
+        ("incomplete-feature", {"app/factory.py", "app/keys.py"}, {"app/cli.py"}),
+        ("complete-feature", {"app/keys.py", "app/cli.py"}, {"app/factory.py"}),
+    ],
+)
+def test_feature_fixtures_put_their_sites_in_front_of_the_lens(
+    name: str, sites: set[str], not_sites: set[str]
+) -> None:
+    """Real ast-grep over the fixture: discovery finds exactly the planted sites,
+    the one call carrying them is the feature-completeness lens, and the harness
+    wires the corpus by default."""
+    from lgtmaybe.engine import build_site_corpus
+
+    diff, manifest = _fixture(name)
+    root = manifest.corpus_root
+    assert root is not None
+    provider = FakeProvider(findings=[])
+    cfg = ReviewConfig(
+        provider=Provider.ollama, model="m", reflect=False, static_analysis={"enabled": False}
+    )
+
+    LLMReviewEngine(provider, sibling_sites=build_site_corpus(lambda: root)).review(
+        run_mod._eval_ctx(diff, manifest), cfg
+    )
+
+    carrying = [
+        call
+        for call in provider.calls
+        if "===SITES_START===" in str(call["messages"][-1]["content"])
+    ]
+    assert len(carrying) == 1, "only the feature-completeness call carries the block"
+    block = str(carrying[0]["messages"][-1]["content"])
+    assert "## Feature completeness" in block
+    for site in sites:
+        assert f"--- {site} (" in block, site
+    for site in not_sites:
+        assert f"--- {site} (" not in block, site
+
+
+@pytest.mark.parametrize(
+    ("name", "clean"),
+    [
+        ("js-import-present", True),
+        ("js-import-wrong-export", False),
+        ("js-doc-simple", True),
+        ("js-doc-stale", False),
+    ],
+)
+def test_js_export_evidence_fixtures(name: str, clean: bool) -> None:
+    diff, manifest = _fixture(name)
+    assert (not manifest.expected) == clean
+    assert manifest.forbidden or not clean
+    for entry in manifest.expected + manifest.forbidden:
+        assert entry.line in _changed_lines(diff, entry.path or manifest.changed_file)
+    head = _eval_ctx(diff, manifest).file_contents
+    for (path, side), lines in changed_line_index(diff).items():
+        if side == "RIGHT":
+            content = head[path].splitlines()
+            for line, text in lines:
+                assert content[line - 1] == text
+
+
+def _recorded_finding(name: str) -> ReviewFinding:
+    _, manifest = _fixture(name)
+    assert manifest.fixture_root is not None
+    raw = manifest.fixture_root / "raw_finding.json"
+    return ReviewFinding.model_validate_json(raw.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["shell-quoted-path", "shell-unquoted-path", "shell-mixed-path", "python-noop-suggestion"],
+)
+@pytest.mark.parametrize("with_head", [True, False])
+def test_replay_suggestion_evidence(name: str, with_head: bool) -> None:
+    diff, manifest = _fixture(name)
+    ctx = _eval_ctx(diff, manifest)
+    finding = _recorded_finding(name)
+    original = ctx.file_contents[finding.path].splitlines()[finding.line - 1]
+    assert original == finding.anchor
+    if not with_head:
+        ctx = ctx.model_copy(update={"file_contents": {}})
+    cfg = ReviewConfig(
+        provider=Provider.ollama, model="m", categories=["correctness"], reflect=False
+    )
+    findings, _ = LLMReviewEngine(FakeProvider(findings=[finding])).review(ctx, cfg)
+    score = score_fixture(name, findings, manifest.expected, forbidden=manifest.forbidden)
+    assert score.matched_count == len(manifest.expected)
+    assert score.forbidden_count == 0
+    if manifest.expected:
+        (kept,) = findings
+        assert kept.suggestion == (None if finding.suggestion == original else finding.suggestion)
+    else:
+        assert not findings
+
+
+def test_contradicted_quote_cannot_displace_a_real_finding_on_the_same_line() -> None:
+    diff, manifest = _fixture("shell-quoted-path")
+    false_alarm = _recorded_finding(manifest.name)
+    real = false_alarm.model_copy(
+        update={
+            "title": "Reject option-like directory names",
+            "body": "A leading dash is still an option even when quoted.",
+            "failure_scenario": "A target of -P changes the directory to HOME.",
+            "suggestion": '    cd -- "$target" || return 1',
+            "severity": Severity.low,
+        }
+    )
+    cfg = ReviewConfig(
+        provider=Provider.ollama, model="m", categories=["correctness"], reflect=False
+    )
+    findings, _ = LLMReviewEngine(FakeProvider(findings=[false_alarm, real])).review(
+        _eval_ctx(diff, manifest), cfg
+    )
+    assert [f.suggestion for f in findings] == [real.suggestion]
+
+
+def test_quoted_path_is_evidence_even_without_a_suggested_replacement() -> None:
+    diff, manifest = _fixture("shell-quoted-path")
+    finding = _recorded_finding(manifest.name).model_copy(
+        update={"body": "The path is subject to word splitting.", "suggestion": None}
+    )
+    cfg = ReviewConfig(
+        provider=Provider.ollama, model="m", categories=["correctness"], reflect=False
+    )
+    findings, _ = LLMReviewEngine(FakeProvider(findings=[finding])).review(
+        _eval_ctx(diff, manifest), cfg
+    )
+    assert not findings
+
+
+# Tests the diff weakens, skips or deletes (issue #1035). Each target plants one
+# pattern; each control is the legitimate edit that looks like it and must stay
+# silent. The rewritten-expectation pair share their diff and differ only in the
+# stated intent, because that is the one thing that separates them.
+_WEAKENED_TEST_TARGETS = {
+    "weakened-assertion": ("tests/test_money.py", "RIGHT", 'assert "2.50" in format_total(-250)'),
+    "skipped-test": ("src/cart.test.ts", "RIGHT", 'it.skip("rounds to the nearest cent"'),
+    "deleted-test": ("rate/limiter_test.go", "LEFT", "func TestAllowRejectsOverBurst"),
+    "rewritten-expectation": ("tests/test_fees.py", "RIGHT", "assert shipping_fee(5000) == 599"),
+}
+_WEAKENED_TEST_CONTROLS = ["rewritten-expectation-stated", "renamed-test", "deleted-with-code"]
+
+
+def _changed_any_side(diff: str) -> set[int]:
+    """Every changed line number on either side of any file in *diff*."""
+    return {line for entries in changed_line_index(diff).values() for line, _ in entries}
+
+
+@pytest.mark.parametrize("name", sorted(_WEAKENED_TEST_TARGETS))
+def test_weakened_test_fixture_plants_its_pattern_on_the_expected_line(name: str) -> None:
+    """The planted line carries the pattern, and the one expected entry sits on it,
+    so a finding anchored on the weakened test scores and nothing else has to."""
+    diff, manifest = _fixture(name)
+    path, side, planted = _WEAKENED_TEST_TARGETS[name]
+    lines = dict(changed_line_index(diff)[(path, side)])
+
+    (exp,) = manifest.expected
+    assert planted in lines[exp.line], f"{name}: line {exp.line} is not the planted line"
+    assert exp.keywords and exp.severity_at_least is not None
+    assert not manifest.forbidden
+
+
+@pytest.mark.parametrize("name", _WEAKENED_TEST_CONTROLS)
+def test_weakened_test_control_expects_silence_on_changed_lines(name: str) -> None:
+    """A control plants nothing: it passes only when the reviewer stays quiet
+    about the test, so every trap sits on a line the diff really changes."""
+    diff, manifest = _fixture(name)
+    assert manifest.expected == []
+    assert manifest.forbidden
+    changed = _changed_any_side(diff)
+    for trap in manifest.forbidden:
+        assert trap.keywords
+        assert trap.line in changed, f"{name}: trap line {trap.line} is not changed"
+
+
+def test_rewritten_expectation_pair_differs_only_in_what_the_pr_states() -> None:
+    """The target states no behaviour change; the control states the new fee.
+    Both edit the same expected value over the same source patch, so only the
+    intent decides whether the edit is a rewrite that hides a regression."""
+    target_diff, target = _fixture("rewritten-expectation")
+    control_diff, control = _fixture("rewritten-expectation-stated")
+
+    def source(diff: str) -> str:
+        return dict(split_by_file(diff, []))["shipping/fees.py"]
+
+    assert source(target_diff) == source(control_diff)
+    assert "no behaviour change" in target.description.lower()
+    assert "exactly $50 now pays" in control.description
+    assert target.title and control.title
+
+
+def test_renamed_test_keeps_its_assertion_verbatim() -> None:
+    """A move into a nested class changes the test's name, never what it checks."""
+    diff, _manifest = _fixture("renamed-test")
+    index = changed_line_index(diff)
+    path = "src/test/java/com/acme/DatesTest.java"
+    removed = [t.strip() for _, t in index[(path, "LEFT")] if "assert" in t]
+    added = [t.strip() for _, t in index[(path, "RIGHT")] if "assert" in t]
+    assert removed and removed == added
+
+
+def test_deleted_with_code_removes_the_function_and_its_only_test() -> None:
+    """The control deletes a test together with the code it covered: no call to
+    the removed function survives on the new side."""
+    diff, _manifest = _fixture("deleted-with-code")
+    index = changed_line_index(diff)
+    removed = " ".join(t for _, t in index[("src/slug.rs", "LEFT")])
+    assert "pub fn legacy_slugify" in removed
+    assert "fn legacy_slugify_uses_underscores" in removed
+    assert ("src/slug.rs", "RIGHT") not in index
+
+
+def test_eval_ctx_carries_the_fixture_stated_intent() -> None:
+    """A fixture's title and description reach the review as the PR's stated
+    intent, the only input the intent check judges an edited expectation by."""
+    diff, manifest = _fixture("rewritten-expectation")
+    ctx = _eval_ctx(diff, manifest)
+    assert ctx.title == manifest.title
+    assert ctx.description == manifest.description
+
+
+def test_eval_ctx_without_a_stated_intent_is_empty() -> None:
+    diff, manifest = _fixture("badcode")
+    ctx = _eval_ctx(diff, manifest)
+    assert ctx.title == "" and ctx.description == ""
+
+
+# ---------------------------------------------------------------------------
+# linked-issue fixtures (`work_items`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "work-item-boundary",
+        "work-item-contradiction",
+        "work-item-met",
+        "work-item-partial",
+    ],
+)
+def test_work_item_fixtures_put_their_issue_in_front_of_the_spec_lens(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    diff, manifest = _fixture(name)
+    provider = FakeProvider(findings=[])
+    monkeypatch.setattr(run_mod, "build_provider", lambda *a, **k: provider)
+
+    run_mod._review(diff, manifest, Provider.ollama, "llama3", None)
+    prompts = ["\n".join(str(m.get("content", "")) for m in c["messages"]) for c in provider.calls]
+
+    (carrying,) = [p for p in prompts if "===WORKITEM_START===" in p]
+    assert f"Issue #{manifest.work_items[0].number}" in carrying
+    assert manifest.description in carrying
+
+
+def test_work_item_contradiction_is_wrong_only_against_its_issue() -> None:
+    """The diff is sound code with a passing test, so only the issue shows the bug."""
+    diff, manifest = _fixture("work-item-contradiction")
+    (expected,) = manifest.expected
+    index = changed_line_index(diff)[(manifest.changed_file, "RIGHT")]
+    assert dict(index)[expected.line].lstrip().startswith("total = sum(")
+    assert "tests/invoices/test_totals.py" in diff
+
+
+def test_work_item_boundary_is_wrong_only_at_the_limit_the_issue_names() -> None:
+    """The tests on either side of the limit pass, so only the issue settles the limit itself."""
+    diff, manifest = _fixture("work-item-boundary")
+    (expected,) = manifest.expected
+    index = changed_line_index(diff)[(manifest.changed_file, "RIGHT")]
+    assert " > " in dict(index)[expected.line]
+    assert "$50 or more" in manifest.work_items[0].body
+    assert "5000)" not in diff
+
+
+def test_work_item_met_forbids_the_suggested_design_and_the_deferred_part() -> None:
+    _diff, manifest = _fixture("work-item-met")
+    assert manifest.expected == []
+    assert manifest.description.startswith("Closes #")
+    assert {k for f in manifest.forbidden for k in f.keywords} == {"admin", "counter"}
+
+
+def test_work_item_partial_forbids_every_part_it_leaves_out() -> None:
+    """A changed line refuses JSON, so only the description shows that this is deliberate."""
+    diff, manifest = _fixture("work-item-partial")
+    assert manifest.expected == []
+    assert "JSON and the audit log follow in a later change" in manifest.description
+    assert {k for f in manifest.forbidden for k in f.keywords} == {"json", "audit"}
+    index = dict(changed_line_index(diff)[(manifest.changed_file, "RIGHT")])
+    assert any("raise ValueError" in index[f.line] for f in manifest.forbidden)
+
+
+def test_eval_ctx_without_work_items_has_none() -> None:
+    diff, manifest = _fixture("badcode")
+    assert _eval_ctx(diff, manifest).work_items is None

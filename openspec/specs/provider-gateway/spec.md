@@ -5,18 +5,23 @@
 The LLM adapter track: one litellm-backed client behind the `ProviderClient`
 port, a factory that builds it from the `--provider` flag, and credential
 resolution as a chain of responsibility — the wedge being keyless OIDC/WIF for
-Bedrock/Vertex/Azure with no static cloud keys, ever.
+Bedrock/Vertex/Azure with no static cloud keys, ever. How each request is
+shaped for its route (params, schema mechanism) lives in
+`provider-request-shaping`.
 ## Requirements
 ### Requirement: One flag builds the whole client
 
 `build_provider` SHALL map `(provider, model)` plus optional key/base/fallback
 to a configured client - provider strategy selection lives here, not in the
 engine. All model slots (triage, review, reflect) share one provider and one
-set of credentials. The GitHub Action setup SHALL show that Marketplace users
-select the provider, model, and matching authentication inputs in workflow
-configuration. It SHALL also state that the Action uses GitHub Actions' built-in
-token and does not require a separate GitHub App.
+set of credentials.
 <!-- anchor: provider.factory -->
+
+#### Scenario: Marketplace setup
+- **WHEN** a user configures the GitHub Action
+- **THEN** show the provider, model and matching workflow authentication
+  inputs. Explain that the built-in token suffices without a separate GitHub
+  App.
 
 #### Scenario: user picks a provider
 - **WHEN** `--provider bedrock` is given
@@ -37,12 +42,19 @@ token and does not require a separate GitHub App.
 Resolution SHALL try the chosen provider's native mode first (ambient cloud
 creds for bedrock/vertex/azure), then an API key from flag/env; ollama needs
 neither; openai-compatible needs an `api_base` with the key optional
-(placeholder when absent). Vertex ambient credential probing MUST prefer
-`CLOUDSDK_CONFIG`, then use `%APPDATA%\gcloud` on Windows or
-`~/.config/gcloud` on POSIX. Static cloud keys (AWS keys, service-account JSON)
+(placeholder when absent). Static cloud keys (AWS keys, service-account JSON)
 are never accepted or required; exhaustion fails with a clear "how to auth
 this provider" message.
 <!-- anchor: provider.credentials -->
+
+#### Scenario: Probing Vertex ambient credentials
+- **WHEN** locating gcloud credentials
+- **THEN** prefer `CLOUDSDK_CONFIG`, then `%APPDATA%\gcloud` on Windows or
+  `~/.config/gcloud` on POSIX, then google-auth's chain
+
+#### Scenario: Keyless Azure
+- **WHEN** supplying litellm credentials
+- **THEN** pass a refreshing token provider instead of a single token
 
 #### Scenario: nothing resolves
 - **WHEN** a provider has neither ambient creds nor a key
@@ -57,15 +69,38 @@ this provider" message.
 - **WHEN** `CLOUDSDK_CONFIG` is set
 - **THEN** that directory is checked before the platform default
 
+#### Scenario: Vertex on a GCP runtime
+- **WHEN** only metadata-server credentials exist (GCE, GKE, Cloud Run)
+- **THEN** ambient Vertex authentication is detected
+
+#### Scenario: keyless Azure has no ambient credential
+- **WHEN** no key is supplied and `DefaultAzureCredential` finds no credential
+- **THEN** the run fails at start-up with the keyless guidance and the SDK's detail
+
+### Requirement: A subscription sign-in is used, never started, by a review
+
+The `chatgpt` provider SHALL use the sign-in `lgtmaybe login chatgpt` stored in
+litellm's token file, and a review MUST never start litellm's device-code
+prompt: it prints to stdout (breaking MCP stdio and `--format json`) and polls
+in every lens call. The resolver SHALL renew the sign-in once before the
+fan-out, and fail at start-up naming the login command when it cannot.
+<!-- anchor: provider.subscription-sign-in -->
+
+#### Scenario: no stored sign-in
+- **WHEN** `--provider chatgpt` runs with no token file, as on a CI runner
+- **THEN** it fails at start-up naming `lgtmaybe login chatgpt` and the path read
+
+#### Scenario: the refresh token is revoked
+- **WHEN** litellm cannot renew the stored sign-in
+- **THEN** the run fails with the login command and nothing is printed to stdout
+
 ### Requirement: Completion calls retry, fall back, cache, and time out
 
-`LiteLLMProvider.complete` SHALL enforce the configured request timeout at the
-adapter boundary, retry transient failures within its bounded budget, switch to
-`fallback_model` when the primary is exhausted, and place explicit cache
-breakpoints on the shared prefix for supported routes. Cache usage SHALL land
-on `ProviderResult`, as SHALL the reasoning-token count where the route reports
-one — on successful calls, not only on the truncated ones that name it as a
-cause, since a ceiling-hitting call offers no healthy call to compare against.
+`LiteLLMProvider.complete` SHALL enforce request timeout at the adapter, bound
+transient retries and switch only to a distinct resolved `fallback_model` ID.
+Set explicit shared-prefix cache breakpoints where supported. Record cache
+usage and available reasoning counts on `ProviderResult` even for successes to
+compare against truncations.
 <!-- anchor: provider.complete -->
 
 #### Scenario: provider SDK ignores its timeout
@@ -73,7 +108,7 @@ cause, since a ceiling-hitting call offers no healthy call to compare against.
   timeout
 - **THEN** the adapter raises a timeout error reporting the measured wait, and does
   not retry it — an identical request against an identical budget can only fail the
-  same way — while a configured fallback model is still tried
+  same way — while a distinct fallback model is still tried
 
 #### Scenario: the account is out of prepaid credit
 - **WHEN** a route refuses the request because the balance cannot cover it —
@@ -94,23 +129,23 @@ cause, since a ceiling-hitting call offers no healthy call to compare against.
   wasted and a permanent error is not masked as a retryable timeout
 
 #### Scenario: primary model keeps failing
-- **WHEN** retries on the primary model are exhausted and a fallback is set
+- **WHEN** retries on the primary model are exhausted and a distinct fallback is set
 - **THEN** the call completes on the fallback model instead of failing the review
 
 ### Requirement: A caller may own a truncation and name the model
 
-The adapter SHALL let a caller that holds a better remedy for a truncation ask
-for that one failure back rather than switching model beneath it, and SHALL let
-one call name the model it runs on. Both exist for the engine, which holds the
-payload and the token counts a truncation carries and so can shrink the payload
-or lower the thinking budget on the model the user chose — remedies this adapter
-cannot reach. The resolved fallback SHALL be readable, so the caller can spend
-the escalation itself instead of re-billing the primary to reach it; a call that
-already names its model SHALL NOT fall back again, and every failure the caller
-did not claim SHALL still fall back here. Whichever model answered SHALL land on
-`ProviderResult`: it is unknowable outside this adapter, and it is the only
-thing separating a rescued review from an ordinary one.
+The adapter SHALL let a caller that holds a better remedy for a truncation ask for that
+one failure back rather than switching model beneath it, and SHALL let one call name the
+model it runs on. Both exist for the engine, which holds the payload and the token counts
+a truncation carries and so can shrink the payload or lower the thinking budget on the
+model the user chose — remedies this adapter cannot reach.
 <!-- anchor: provider.escalation -->
+
+#### Scenario: Explicit escalation
+- **WHEN** the engine reads the resolved fallback and names it directly to avoid
+  re-billing the primary
+- **THEN** never fall back again. Otherwise try a distinct fallback on every unclaimed
+  failure. Report the answering model on `ProviderResult` to identify rescued calls.
 
 #### Scenario: the caller owns the truncation remedy
 - **WHEN** a call asking to defer truncation runs out of output tokens
@@ -118,7 +153,7 @@ thing separating a rescued review from an ordinary one.
 
 #### Scenario: another failure under the same request
 - **WHEN** that call fails for any other reason
-- **THEN** the fallback model is tried as it always was
+- **THEN** a distinct fallback model is still tried
 
 #### Scenario: the escalation itself fails
 - **WHEN** a call naming the model to run on fails
@@ -131,6 +166,11 @@ thing separating a rescued review from an ordinary one.
 #### Scenario: a fallback answered
 - **WHEN** any call completes on a model other than the one asked for
 - **THEN** the result names the model that answered it
+
+#### Scenario: fallback names the same model
+- **WHEN** a call already uses the resolved fallback model
+- **THEN** the adapter keeps the normal retry budget and reports the original failure
+- **AND** the engine gets no escalation target if the review model also matches
 
 ### Requirement: The reasoning spend is reported against what it was drawn from
 
@@ -183,177 +223,47 @@ slept past it.
 - **THEN** it retries in fractions of a second, because the condition is gone by
   the time the next request lands
 
-### Requirement: A rejected request param degrades, it does not fail the review
-
-The adapter SHALL degrade a request param the model refuses and re-send once
-rather than fail — `temperature` when only the default value is accepted,
-`reasoning_effort` when the route refuses the effort field it becomes (judged
-before the schema, whose matcher would otherwise claim `output_config.effort`
-and drop the wrong param), and the structured-output `response_format` under
-either spelling of the field it becomes: the Anthropic layer's
-`output_config.format` or the Converse-level `outputConfig`. `drop_params`
-cannot cover these — the capability map says the param is supported, so the
-refusal is only visible in the error. A rejected `response_format` SHALL first
-be re-sent as the SAME schema as a forced tool call; only a route refusing
-that too falls back to prompt-instructed JSON. Each outcome SHALL be
-remembered for THAT MODEL's later calls only, and losing the schema SHALL be
-announced once — silently, it reads as a model that stopped honouring it.
-litellm's stdout banner SHALL be suppressed, and the engine MAY ask for the
-same drop on the one trigger the adapter cannot see: a well-formed reply that
-is not findings.
-<!-- anchor: provider.param-drop -->
-
-#### Scenario: the route rejects the structured-output field
-- **WHEN** a Bedrock model 400s on the field `response_format` became
-- **THEN** the same schema is re-sent as a forced tool call and the rest of the
-  fan-out uses that shape up front, keeping enforcement instead of losing it
-
-#### Scenario: another model shares the provider
-- **WHEN** one model rejects the schema while a second model — a fallback, or
-  the triage or reflect slot — is served by the same client
-- **THEN** the second model keeps sending `response_format`, rather than losing
-  it to a refusal from a model it never ran
-
-#### Scenario: an unrelated error arrives on the same call
-- **WHEN** a failure under those params names neither a rejected param nor a
-  rejected value
-- **THEN** it propagates unchanged, rather than being retried bare and masked
-
-#### Scenario: a provider error is mapped during a machine-readable run
-- **WHEN** litellm maps a provider error while `--format json` is in force
-- **THEN** nothing is printed to stdout, so the findings array stays parseable
-
-### Requirement: The schema mechanism is chosen for the route before the first call
-
-The adapter SHALL consult the same supported-params list litellm's `drop_params`
-consults, once per model, before the first request that carries a schema: a
-route that omits `response_format` but takes `tools` gets the schema as the
-forced tool call up front, a route with neither drops it up front and announces
-the downgrade, and a lookup failure leaves the schema on so the request-level
-recoveries still apply. Without this a route litellm strips the field from (zai)
-reviewed with no schema while the adapter reported enforcement was on — no 400,
-no empty body, nothing for the existing recoveries to see.
-<!-- anchor: provider.schema-route -->
-
-#### Scenario: the route lists tools but not response_format
-- **WHEN** the first schema-carrying call for a zai model is made
-- **THEN** it goes out as a forced tool call, `sends_response_format` stays true,
-  and no round-trip is spent learning it
-
-#### Scenario: the route lists neither
-- **WHEN** a route takes no structured-output mechanism at all
-- **THEN** the schema is dropped before the first call and the drop is announced
-
-### Requirement: A Claude request that turns thinking on carries no temperature
-
-The factory SHALL withhold `temperature` from a request whose `reasoning_effort`
-turns extended thinking on for a Claude model on the anthropic, bedrock or
-vertex route, and SHALL say so: Anthropic refuses a temperature beside
-thinking (`temperature` may only be set to 1 when thinking is enabled) and
-litellm forwards both. An effort that switches thinking off (`none`,
-`default`), no effort, or a non-Claude model keeps the temperature. The
-adapter's temperature-rejection matcher SHALL recognise Anthropic's wording as
-the backstop for a gateway route the factory does not recognise.
-<!-- anchor: provider.thinking-sampling -->
-
-#### Scenario: an effort is configured on the anthropic route
-- **WHEN** `reasoning_effort: medium` and the default `temperature: 0.0` are set
-- **THEN** the request carries the effort and no temperature, and the omission
-  is logged
-
-#### Scenario: the effort is `none`
-- **WHEN** `reasoning_effort: none` is set on a Claude model
-- **THEN** the temperature is sent, because thinking is off
-
 ### Requirement: The adapter reports how much prompt its model can take
 
 The adapter SHALL expose `input_budget()`: ollama's `num_ctx` when it sends
 one, else the `max_input_tokens` litellm's model map records for the resolved
 model string, less the output ceiling the adapter will send; None when the map
 has no entry or no window, so an unknown model never shrinks a budget. A
-prompt the backend refuses for its window SHALL be raised as
-`ProviderInputTooLarge` — never retried in place, never stamped unrecoverable,
-and handed to a caller that owns the remedy exactly as a truncation is.
+ceiling that fills the whole window SHALL cap the budget at half the window,
+with a warning naming both, never None.
 <!-- anchor: provider.input-budget -->
+
+#### Scenario: Backend rejects the prompt size
+- **WHEN** the prompt exceeds the backend window
+- **THEN** raise `ProviderInputTooLarge` without retrying in place or stamping
+  unrecoverable. Hand it back like a truncation when the caller owns the
+  remedy.
 
 #### Scenario: an ollama model
 - **WHEN** the factory sent `num_ctx` and a finite `max_tokens`
 - **THEN** the budget is their difference, whatever the map says of the model
 
+#### Scenario: the output ceiling fills the window
+- **WHEN** `max_tokens` is at least `num_ctx` (8192 under the default 16,384)
+- **THEN** the budget is half the window and a warning names both numbers
+
 #### Scenario: the backend refuses the prompt
 - **WHEN** litellm raises `ContextWindowExceededError`
 - **THEN** the call fails once as `ProviderInputTooLarge`, and the engine splits
 
-### Requirement: The bedrock schema is narrowed to the subset its validator takes
-
-On the bedrock route the structured-output schema SHALL go out without the
-numeric-bound keywords pydantic derives from field constraints (`minimum`,
-`maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`): Bedrock's
-structured-output validator treats them as extra inputs and 400s the whole
-request before the model ever runs. The request SHALL otherwise carry the exact
-dict litellm would derive from the pydantic class itself, applied per effective
-model — a non-bedrock fallback keeps the class, whose own route derives its own
-schema dialect from it — and the strip SHALL remove only keywords, never a
-property that happens to share a keyword's name. Nothing is enforced less: the
-same pydantic model re-checks the bounds when the reply is parsed.
-<!-- anchor: provider.schema-subset -->
-
-#### Scenario: a bedrock model is asked for structured output
-- **WHEN** a review call goes out to a bedrock model with a pydantic
-  `response_format` whose fields carry `ge`/`le` bounds
-- **THEN** the request carries the schema litellm would derive minus the bound
-  keywords, and the reply is still validated against the full model on parse
-
-#### Scenario: the tool-mode fallback re-sends the schema
-- **WHEN** the route refuses `response_format` and the schema is re-sent as a
-  forced tool call
-- **THEN** the tool's parameters carry the stripped schema too, so the same
-  validator cannot reject the recovery
-
-### Requirement: A configured param is never discarded in silence
-
-The factory SHALL name at startup every param the user configured that litellm's
-capability map says the resolved model will not accept. `drop_params` is on so
-one unsupported param cannot fail a whole review; the cost is that a knob which
-was never connected is otherwise indistinguishable from one that did not help.
-The check is keyed off litellm's own maps rather than a per-param special case,
-and judges only OpenAI-vocabulary params — a provider-native option (ollama's
-`num_ctx`) is not litellm's to drop. As a deliberate, narrowly scoped exception
-to normalising every provider through litellm, a reasoning budget litellm will
-not forward to OpenRouter SHALL instead be sent as OpenRouter's own top-level
-`reasoning` object — and never beside the flat param, which OpenRouter rejects.
-<!-- anchor: provider.param-support -->
-
-#### Scenario: the model has no channel for a configured param
-- **WHEN** a reasoning budget is configured for a model litellm's map says has
-  no reasoning channel
-- **THEN** the run names the ignored param up front, rather than the budget
-  vanishing and leaving a truncated review to be blamed on the diff
-
-#### Scenario: OpenRouter fronts a model litellm's map does not know
-- **WHEN** a reasoning budget is configured on openrouter and litellm would drop
-  it — its transformation forwards the flat param only for models already flagged
-  reasoning-capable, which the newest models are not
-- **THEN** the budget goes out in OpenRouter's native `reasoning` object, and the
-  flat param is not sent alongside it
-
-#### Scenario: the configured value has no equivalent on the route
-- **WHEN** a configured value is outside the route's own vocabulary
-- **THEN** it is reported as ignored rather than translated into a nearby value,
-  which would buy a budget nobody asked for
-
 ### Requirement: A blown output ceiling is named, not retried
 
-A completion that stopped because it ran out of output tokens SHALL be raised
-as its own failure naming `max_tokens` as the ceiling reached — usually a value
-the user set, not the model's own — plus the reasoning-token count where the
-route reports it, and SHALL carry the cut-off body so the engine can salvage the
-findings finished before the cut, and both counts as data so a caller can tell a
-long answer from exhausted thinking without reading the message. It SHALL NOT be
-retried — at temperature 0 the identical request reaches the identical ceiling,
-and each attempt costs a full ceiling-length generation — while a configured
-fallback model is still tried.
+An output-token cutoff SHALL raise a distinct failure naming the reached
+`max_tokens` (usually user-set, not the model limit) and any reported
+reasoning-token count. Include both counts as data to distinguish reasoning
+from payload exhaustion without parsing messages. Carry the cut body for
+salvage of completed findings.
 <!-- anchor: provider.truncation -->
+
+#### Scenario: Avoiding identical retries
+- **WHEN** a call exhausts its output ceiling
+- **THEN** skip identical retries that cost another full generation and at
+  temperature 0 hit the same cap. Still try a configured fallback.
 
 #### Scenario: the model generates to its output limit
 - **WHEN** a completion returns with a `length` finish reason
@@ -373,14 +283,16 @@ fallback model is still tried.
 ### Requirement: A ceiling hit is detected even when the route will not say
 
 Detection SHALL read the finish reason where the route reports it plainly, and
-SHALL additionally treat a response that generated to a ceiling lgtmaybe itself
-configured as a ceiling hit. litellm rewrites a finish reason it does not
-recognise to `stop`, and ollama reports nothing useful, so on those routes
-spending the whole cap is the only evidence there is — and without this a cut-off
-call renders in the profile as a clean, cheap success, which is what had
-benchmark tooling counting zero truncations. Judged only against a ceiling
-lgtmaybe set: with none configured a long answer is just a long answer.
+SHALL additionally treat a response that generated to a ceiling lgtmaybe
+itself configured as a ceiling hit. Judged only against a ceiling lgtmaybe
+set: with none configured a long answer is just a long answer.
 <!-- anchor: provider.ceiling-detection -->
+
+#### Scenario: Unreliable finish reasons
+- **WHEN** litellm rewrites an unknown finish reason to `stop` or ollama gives
+  none
+- **THEN** count full use of our cap as truncation so profiles and benchmarks
+  do not report a clean cheap success
 
 #### Scenario: the route misreports why it stopped
 - **WHEN** a provider reports a ceiling hit under a name litellm maps to `stop`
@@ -397,13 +309,11 @@ lgtmaybe set: with none configured a long answer is just a long answer.
 
 ### Requirement: Defaults are provider-aware
 
-Timeouts SHALL default long for providers that may front a slow model —
-local-capable ones (ollama/openai-compatible) and openrouter, a gateway to
-arbitrary models including slow reasoning ones — and short for direct cloud
-providers; a local-capable default SHALL additionally scale with the fan-out
-width, bounded by the whole-review deadline, because a queued call spends that
-budget waiting rather than working; the litellm model string is derived per
-provider so users give bare model ids.
+Timeouts SHALL default long for ollama, openai-compatible and openrouter,
+which may serve slow local or reasoning models, and short for direct cloud
+providers. Local-capable defaults also scale with fan-out width up to the
+whole-review deadline because queued calls spend timeout budget waiting.
+Derive the litellm model string per provider from bare model ids.
 <!-- anchor: provider.defaults -->
 
 #### Scenario: no timeout configured
@@ -437,16 +347,21 @@ provider so users give bare model ids.
 ### Requirement: A runaway-prone route gets a finite output ceiling
 
 `max_tokens` unset SHALL resolve to one finite ceiling for ollama,
-openai-compatible and openrouter, and to none for the first-party APIs, because a
-model under structured output can decode without terminating and the only thing
-that would otherwise stop it is the deliberately generous per-call timeout.
-The failure follows from the model and the structured-output task rather than
-from where the model runs: measured, a hosted route returned a 393k-token
-response that parsed into 699 false positives on a diff with nothing wrong in it. A configured value SHALL win,
-`0` SHALL mean explicitly uncapped, and the resolved ceiling and its source SHALL
-be announced before the first call so a truncation is not read as a number the
-user chose.
+openai-compatible and openrouter, and to none for the first-party APIs,
+because a model under structured output can decode without terminating and the
+only thing that would otherwise stop it is the deliberately generous per-call
+timeout.
 <!-- anchor: provider.output-ceiling -->
+
+#### Scenario: Choosing a ceiling
+- **WHEN** resolving output limits
+- **THEN** configured values win and `0` means explicitly uncapped. Announce
+  the ceiling and source before the first call.
+
+#### Scenario: Hosted runaway generation
+- **WHEN** a hosted model also risks nontermination under structured output
+- **THEN** apply the same gateway cap. A hosted response of 393k tokens
+  yielded 699 false positives on a clean diff.
 
 #### Scenario: no ceiling configured on a runaway-prone route
 - **WHEN** `max_tokens` is unset and the provider is ollama, openai-compatible or

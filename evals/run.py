@@ -20,7 +20,13 @@ from pathlib import Path
 from statistics import fmean
 
 from lgtmaybe.core.models import Provider, ReviewCategory, ReviewConfig, StaticAnalysisConfig
-from lgtmaybe.engine import LLMReviewEngine, ReviewIncompleteError, build_symbol_resolver
+from lgtmaybe.engine import (
+    LLMReviewEngine,
+    ReviewIncompleteError,
+    build_reference_corpus,
+    build_site_corpus,
+    build_symbol_resolver,
+)
 from lgtmaybe.engine.profiling import profiler
 from lgtmaybe.local import local_file_reader
 from lgtmaybe.providers.credentials import resolve_credentials
@@ -119,12 +125,13 @@ def _review(
     recursive: bool = True,
     symbol_resolution: bool = True,
     mid_review_retrieval: bool = False,
+    related_tests: bool | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
     top_k: int | None = None,
     categories: list[ReviewCategory] | None = None,
     context_lines: int | None = None,
-    static_analysis: bool = False,
+    static_analysis: bool | None = None,
     triage_model: str | None = None,
     preset: str | None = None,
 ):
@@ -136,16 +143,22 @@ def _review(
         cfg_overrides["categories"] = categories
     if context_lines is not None:
         cfg_overrides["context_lines"] = context_lines
-    if static_analysis:
+    if static_analysis is not None:
         # A/B the F1 fusion: installed tools run over the fixture's head/ text
         # and their findings ground the lens prompts, exactly as in production.
-        cfg_overrides["static_analysis"] = StaticAnalysisConfig(enabled=True)
+        # None keeps the production default (on), so --no-static-analysis is
+        # the off arm.
+        cfg_overrides["static_analysis"] = StaticAnalysisConfig(enabled=static_analysis)
     if triage_model is not None:
         cfg_overrides["triage_model"] = triage_model
     if mid_review_retrieval:
         # A/B the cross-file recall the one-round lens deferral buys: the same
         # fixtures, the same model, with and without the extra call.
         cfg_overrides["mid_review_retrieval"] = True
+    if related_tests is not None:
+        # A/B the coverage recall related-test discovery buys: the tests lens
+        # and the auditor see the corpus's tests of the changed functions.
+        cfg_overrides["related_tests"] = related_tests
     if preset is not None:
         cfg_overrides["preset"] = preset
     cfg = ReviewConfig(
@@ -156,7 +169,7 @@ def _review(
         reflect=reflect,
         recursive=recursive,
         # Evals measure model quality, never wall-clock discipline: the
-        # production review deadline (max_review_seconds, default 1800s) would
+        # production review deadline (max_review_seconds, default 3600s) would
         # skip calls mid-eval on a slow local model — a full-preset run on a
         # big fixture can exceed it serially — and silently melt the
         # recall it exists to measure. Always off here.
@@ -179,23 +192,34 @@ def _review(
     # Toggle it off to A/B the forbidden-FP rate with vs without resolution.
     fetch_file = None
     resolve_symbol = None
+    corpus = None
+    sibling_sites = None
     if manifest.corpus_root is not None:
         fetch_file = local_file_reader(manifest.corpus_root)
+        root = manifest.corpus_root
         if symbol_resolution:
-            root = manifest.corpus_root
             resolve_symbol = build_symbol_resolver(lambda: root)
+        if cfg.related_tests:
+            # The corpus stands in for the base checkout the Action clones.
+            corpus = build_reference_corpus(lambda: root)
+        if cfg.feature_completeness:
+            # On by default, as in production: the corpus is the base tree the
+            # Action walks for files listing a set's members.
+            sibling_sites = build_site_corpus(lambda: root)
     engine = LLMReviewEngine(
         build_provider(
             provider,
             model,
             api_key=auth.api_key,
             api_base=auth.api_base,
-            azure_ad_token=auth.azure_ad_token,
+            azure_ad_token_provider=auth.azure_ad_token_provider,
             timeout=timeout,
             **extra,
         ),
         fetch_file=fetch_file,
         resolve_symbol=resolve_symbol,
+        related_tests=corpus,
+        sibling_sites=sibling_sites,
         # Root the workspace at the fixture's corpus, not the process cwd, so a
         # fixture that commits a spec (or directory-rule context files) is read
         # from ITS tree — and so a run started inside a repo that happens to have
@@ -393,13 +417,23 @@ def main(argv: list[str] | None = None) -> int:
         "to measure what the extra call buys in cross-file recall and costs in tokens",
     )
     ap.add_argument(
+        "--related-tests",
+        dest="related_tests",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="show the tests lens and the auditor the tests in the fixture's repo/ "
+        "corpus that reference the changed functions (default on); run the same "
+        "model with and without to measure the coverage recall it buys",
+    )
+    ap.add_argument(
         "--static-analysis",
         dest="static_analysis",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="enable static-analysis fusion (F1) so installed tools (ruff/bandit) "
-        "ground the review with hints over the fixtures' head/ text — run the same "
-        "model with and without to measure the fusion's recall delta",
+        default=None,
+        help="static-analysis fusion (F1): installed tools (ruff/bandit) ground the "
+        "review with hints over the fixtures' head/ text. On by default, as in "
+        "production; run the same model with --no-static-analysis to measure the "
+        "fusion's recall delta",
     )
     ap.add_argument(
         "--triage-model",
@@ -442,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
             recursive=args.recursive,
             symbol_resolution=args.symbol_resolution,
             mid_review_retrieval=args.mid_review_retrieval,
+            related_tests=args.related_tests,
             temperature=args.temperature,
             top_p=args.top_p,
             top_k=args.top_k,

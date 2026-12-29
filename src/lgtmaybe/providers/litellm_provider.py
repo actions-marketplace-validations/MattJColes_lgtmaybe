@@ -17,6 +17,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from enum import Enum
 from typing import Any
 
 import litellm
@@ -38,7 +39,8 @@ from litellm.exceptions import (
     RateLimitError,
 )
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
-from litellm.utils import supports_prompt_caching
+from litellm.types.utils import LlmProviders
+from litellm.utils import ProviderConfigManager, supports_prompt_caching
 from pydantic import BaseModel
 from tenacity import (
     RetryCallState,
@@ -54,8 +56,11 @@ from lgtmaybe.core.models import (
     Provider,
     ProviderResult,
     attempts_of,
+    schema_dropped_on,
     stamp_attempts,
+    stamp_degradation,
     stamp_unrecoverable,
+    temperature_dropped_on,
 )
 from lgtmaybe.core.ports import (
     Message,
@@ -63,7 +68,11 @@ from lgtmaybe.core.ports import (
     ProviderTruncated,
     ProviderWallTimeout,
 )
-from lgtmaybe.providers.factory import CLOUD_TIMEOUT, litellm_model_string
+from lgtmaybe.providers.factory import (
+    CLOUD_TIMEOUT,
+    litellm_model_string,
+    wire_stripped_params,
+)
 
 _log = get_logger(__name__)
 
@@ -107,23 +116,24 @@ _CACHE_CONTROL_PREFIXES = (
     "openrouter/",
 )
 
-# The LOWEST documented minimum cacheable block across the marked routes, not
-# the highest. A prefix under a model's own minimum is silently not cached (no
-# error), and the minimum is per-model: 1,024 for Claude Sonnet 4.x/Opus 4-4.1
-# and Gemini 2.5 Flash; 2,048 for Claude Haiku 3.5; 4,096 for Claude Opus
-# 4.5+/Haiku 4.5 and Gemini 2.5 Pro. Gating on the lowest means we mark
-# whenever caching *could* engage — raising this to the highest would stop
-# marking in the 1k-4k range and lose real caching on the 1,024-token models.
-# Below the floor, though, no model can cache, so the marker is pure
+# The fallback minimum cacheable block, used only when litellm's model map has
+# no usable ``prompt_cache_min_tokens`` for the model (see
+# :func:`_prompt_cache_min_tokens`). A prefix under a model's own minimum is
+# silently not cached (no error), and the minimum is per-model: 1,024 for
+# Claude Sonnet 4.x/Opus 4-4.1 and Gemini 2.5 Flash; 2,048 for Claude Haiku 3.5
+# and Gemini 2.5 Pro; 4,096 for Claude Opus 4.5+/Haiku 4.5. When the map is
+# silent this is the LOWEST of those, not the highest: gating on the lowest
+# marks whenever caching *could* engage, and a too-low guess costs at most a
+# marker the provider ignores. Below it no model caches, so the marker is pure
 # request-shape churn: skip it and send the message unchanged.
 _MIN_CACHEABLE_TOKENS = 1024
 
 # Errors that retrying cannot fix: bad credentials, a malformed/unsupported
 # request, an unknown model, a denied permission, and a content-policy block
 # (ContentPolicyViolationError subclasses BadRequestError, so it's covered).
-# Retrying these just burns the backoff budget — and, stacked across every lens,
-# turns an instant failure into many minutes of wasted runner time (the gpt-5.5
-# quota failure that ran ~13 min before surfacing). Fail fast instead.
+# Retrying these just burns the backoff budget — and, stacked across every
+# lens, turns an instant failure into many minutes of wasted runner time.
+# Fail fast instead.
 _PERMANENT_ERROR_TYPES: tuple[type[Exception], ...] = (
     AuthenticationError,
     BadRequestError,
@@ -176,6 +186,26 @@ _EXPIRED_CREDENTIAL_MARKERS = (
 _COST_ATTR = "cost_usd"
 
 
+def _merged_cost(spent: float | None, new: float | None) -> float | None:
+    """Two optional prices into one optional total: a call recovered by a
+    fallback or an empty-reply re-send must report the whole bill, not only
+    the recovery's part of it (the same rule `attempts` follows)."""
+    if spent is None and new is None:
+        return None
+    return sum(cost for cost in (spent, new) if cost is not None)
+
+
+class ProviderReturnedNoChoices(Exception):
+    """An HTTP-200 response whose ``choices`` list is empty.
+
+    Raised by ``_map_response`` so the failure names itself instead of surfacing
+    as a bare ``IndexError`` out of ``response.choices[0]``. The adapter owns
+    the type (not core.ports) because the engine has no remedy for it: no
+    payload change fixes a body this malformed, and the endpoint returns it
+    identically on every retry.
+    """
+
+
 def _mentions(exc: BaseException, markers: tuple[str, ...]) -> bool:
     """True when *exc*'s message mentions any of *markers* (case-insensitively)."""
     msg = str(exc).lower()
@@ -209,21 +239,18 @@ def _is_permanent(exc: BaseException) -> bool:
         return True
     # A blown wall clock is not a blip: the retry re-sends the identical request
     # against the identical budget, so attempts 2..N can only fail the same way
-    # and cost another full timeout each. On the generous slow-provider default
-    # that turned one stuck lens into an hour of runner time before the failure
-    # surfaced. One attempt, then say so — and let the fallback model (a genuinely
-    # different request) still have its turn.
+    # and cost another full timeout each. One attempt, then say so — and let
+    # the fallback model (a genuinely different request) still have its turn.
     if isinstance(exc, ProviderWallTimeout):
         return True
     # Nor is a blown output ceiling: at temperature 0 the identical request runs
     # to the identical ceiling, and each attempt costs a full ceiling-length
-    # generation — 65,536 output tokens and 21 minutes, in the run that prompted
-    # this. Same bargain as above: one attempt, then say so, fallback still tried.
-    # This stays permanent even though the ENGINE now retries a truncated call by
-    # splitting the batch: the two are not in tension, they are the division of
-    # labour. Only the engine holds the batch, so only the engine can change the
-    # payload; the adapter can only re-send the same oversized one, which is the
-    # attempt worth refusing.
+    # generation. Same bargain as above: one attempt, then say so, fallback still
+    # tried. This stays permanent even though the ENGINE now retries a truncated
+    # call by splitting the batch: the two are not in tension, they are the
+    # division of labour. Only the engine holds the batch, so only the engine
+    # can change the payload; the adapter can only re-send the same oversized
+    # one, which is the attempt worth refusing.
     if isinstance(exc, ProviderTruncated):
         return True
     # And a refused prompt: the identical request is the identical size. Not
@@ -231,7 +258,11 @@ def _is_permanent(exc: BaseException) -> bool:
     # litellm's ContextWindowExceededError is translated into it before the
     # BadRequestError check there could claim it — so the engine keeps the
     # remedy it holds and the adapter cannot: a smaller payload.
-    return isinstance(exc, ProviderInputTooLarge)
+    if isinstance(exc, ProviderInputTooLarge):
+        return True
+    # The same logic for a body that never contained an answer: re-sending the
+    # identical request just re-bills the identical malformed response.
+    return isinstance(exc, ProviderReturnedNoChoices)
 
 
 # How long to back off between attempts, by what failed.
@@ -241,23 +272,16 @@ def _is_permanent(exc: BaseException) -> bool:
 # the next request lands.
 #
 # A capacity 429 is not that. Gateways that meter a key — OpenRouter above all —
-# meter it per MINUTE, so the generic ladder (with tenacity's default `jitter=1`
-# that is roughly 1.1s + 1.2s + 1.4s) puts all four attempts inside the SAME
-# window, where they can only fail identically. That is how three consecutive
-# reviews each came back "1 of 4 review calls failed" on a rate limit while the
-# other three lenses sailed through. So a rate limit gets its own, much slower
-# ladder: long enough for the next attempt to land in a fresh window.
+# meter it per MINUTE, so the generic ladder puts all four attempts inside the
+# SAME window, where they can only fail identically. A rate limit gets its own,
+# much slower ladder: long enough for the next attempt to land in a fresh window.
 #
 # The number that matters is the CUMULATIVE wait, not how long any one of them
-# looks. The first version of this started at 5s and so waited 5s, 10s, 20s —
-# each of them obviously "slow", and all four attempts still landing inside 36
-# seconds, i.e. inside the very minute that had just refused them. It was the
-# same bug it replaced, one order of magnitude out instead of two, and it read
-# as correct because every individual wait did.
-#
-# Starting at 20s puts the attempts at roughly 20s, 60s and 120s: past the first
-# window, and past the second. `_RATE_LIMIT_BACKOFF_MAX` caps the growth so a
-# fourth-attempt wait cannot run away.
+# looks: waits of 5s, 10s and 20s each read as "slow" and still land all four
+# attempts inside the very minute that just refused them. Starting at 20s puts
+# the attempts at roughly 20s, 60s and 120s: past the first window, and past
+# the second. `_RATE_LIMIT_BACKOFF_MAX` caps the growth so a fourth-attempt
+# wait cannot run away.
 #
 # Both ladders stay well inside the call's existing `stop_before_delay` budget
 # (2.5 × timeout — 1,500s on direct cloud, 4,500s on the slow-capable routes
@@ -273,9 +297,9 @@ _RATE_LIMIT_BACKOFF_MAX = 60.0
 # incomplete-results notice) be what handles it.
 _RETRY_AFTER_CEILING = 120.0
 
-_generic_wait = wait_exponential_jitter(initial=0.1, max=5)
+_generic_wait = wait_exponential_jitter(multiplier=0.1, max=5)
 _rate_limit_wait = wait_exponential_jitter(
-    initial=_RATE_LIMIT_BACKOFF_INITIAL, max=_RATE_LIMIT_BACKOFF_MAX
+    multiplier=_RATE_LIMIT_BACKOFF_INITIAL, max=_RATE_LIMIT_BACKOFF_MAX
 )
 
 
@@ -415,8 +439,8 @@ def _rejects_response_format(exc: Exception) -> bool:
     service rejects the whole request: ``BedrockException - {"message":"The model
     returned the following errors: output_config.format: Extra inputs are not
     permitted"}``. That arrives as a 400 — permanent, so it is never retried —
-    and since every lens sends the same shape, one unsupported field failed the
-    entire review with "every review call failed".
+    and since every lens sends the same shape, one unsupported field fails the
+    entire review.
 
     ``drop_params`` cannot help here: it drops params litellm's capability map
     says a model lacks, and for these models the map says the param is supported.
@@ -431,9 +455,8 @@ def _rejects_response_format(exc: Exception) -> bool:
     support native structured output — a belief keyed on the model id alone, so
     a region or endpoint without the feature refuses the request at the
     Converse layer instead (``extraneous key [outputConfig] is not permitted``,
-    or "This model doesn't support …" prose). Matching only the snake case made
-    exactly those refusals read as permanent, and one unsupported field killed
-    every lens of the review at once.
+    or "This model doesn't support …" prose). Matching only one spelling leaves
+    exactly those refusals reading as permanent.
     """
     return _rejects_field(exc, "response_format", "output_config", "outputconfig", "responseformat")
 
@@ -446,8 +469,8 @@ def _rejects_reasoning_effort(exc: Exception) -> bool:
     ``reasoningConfig`` for other families), and a Bedrock model or region
     without the field 400s on it. The message names ``output_config`` — the
     same word :func:`_rejects_response_format` matches — so without this the
-    refusal was blamed on the SCHEMA: structured output was downgraded for the
-    run, the re-send still carried the effort, and the call failed identically.
+    refusal is blamed on the SCHEMA: structured output gets downgraded for the
+    run, the re-send still carries the effort, and the call fails identically.
     Checked first in :func:`LiteLLMProvider._drop_rejected_param`, and only
     when the request actually carried the effort, so the schema recovery keeps
     running for everything else.
@@ -470,12 +493,18 @@ def _rejects_tool_config(exc: Exception) -> bool:
     server flag it was started without rather than calling the field
     unsupported. vLLM answers ``"auto" tool choice requires
     --enable-auto-tool-choice and --tool-call-parser to be set``, which carries
-    none of ``_REJECTION_PHRASES`` — so without these the 400 read as permanent
-    and killed the review rather than degrading to prompt-instructed JSON.
+    none of ``_REJECTION_PHRASES``, so those phrases stand on their own.
+
+    The spaced spellings are Bedrock's. It does not always name the field: a
+    model or region without forced tool use answers in prose — "This model
+    doesn't support tool choice of type tool" — which carries no underscore,
+    no camel case, and not even the plural ``tools``.
     """
     if any(phrase in str(exc).lower() for phrase in _TOOL_PARSER_PHRASES):
         return True
-    return _rejects_field(exc, "toolconfig", "tool_choice", "toolchoice", "tools")
+    return _rejects_field(
+        exc, "toolconfig", "tool_choice", "toolchoice", "tools", "tool choice", "tool use"
+    )
 
 
 # The one tool we ever offer. Named, not anonymous, because ``tool_choice`` has
@@ -505,25 +534,60 @@ def _json_schema_of(response_format: Any) -> dict[str, Any] | None:
 
 _BEDROCK_PREFIX = "bedrock/"
 
-# Bedrock's structured-output validator accepts only a subset of JSON Schema:
-# the numeric-bound keywords pydantic emits for ``Field(ge=…, le=…)`` —
-# ``ReviewFinding.line``'s ``minimum``, ``confidence``'s ``minimum``/``maximum``
-# — are "Extra inputs" that 400 the whole request before the model ever runs
-# (issue #531). The bounds are re-checked by the same pydantic model when the
-# reply is parsed, so nothing is enforced less by not sending them.
-_SCHEMA_BOUND_KEYS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+# Bedrock's structured-output validator accepts only a subset of JSON Schema —
+# the OpenAI *strict* subset — and answers "Extra inputs are not permitted" for
+# any keyword outside it, 400ing the whole request before the model ever runs.
+#
+# A WHITELIST, not a blacklist, and that is the point: pydantic's rendering of
+# ``Field(ge=…)`` is ``minimum``, and removing a keyword a bug report reached
+# leaves the next one (``default``, emitted for every field carrying one) still
+# on the wire for the next report to find. Naming what the subset takes
+# converges; removing what a bug report reached does not.
+#
+# Everything pruned is a constraint the same pydantic model re-checks when the
+# reply is parsed, so nothing is enforced less by leaving it out. The structural
+# keywords stay: a schema without its ``$defs``/``$ref``/``enum`` constrains
+# nothing at all.
+_BEDROCK_SCHEMA_KEYS = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "prefixItems",
+        "enum",
+        "const",
+        "anyOf",
+        "allOf",
+        "oneOf",
+        "not",
+        "$ref",
+        "$defs",
+        "definitions",
+        "title",
+        "description",
+    }
+)
 
-# Keys whose value maps property NAMES to schemas. The strip descends into
+# Keys whose value maps property NAMES to schemas. The prune descends into
 # their values but never pops keys off the map itself: a field literally named
-# "minimum" is a field, not a keyword.
+# "default" is a field, not a keyword.
 _SCHEMA_NAME_MAPS = ("properties", "$defs", "definitions", "patternProperties")
 
+# The whitelisted keys whose value holds literal VALUES rather than sub-schemas.
+# Descending into them would prune the keys off an object a caller wants matched
+# exactly. Every other value-bearing keyword is pruned before the walk reaches it.
+_SCHEMA_VALUE_KEYS = ("enum", "const")
 
-def _strip_numeric_bounds(schema: dict[str, Any]) -> None:
-    """Remove the numeric-bound keywords from *schema*, in place, recursively."""
-    for key in _SCHEMA_BOUND_KEYS:
-        schema.pop(key, None)
+
+def _prune_to_supported_keys(schema: dict[str, Any]) -> None:
+    """Keep only :data:`_BEDROCK_SCHEMA_KEYS` in *schema*, in place, recursively."""
+    for unsupported in [key for key in schema if key not in _BEDROCK_SCHEMA_KEYS]:
+        schema.pop(unsupported, None)
     for key, value in schema.items():
+        if key in _SCHEMA_VALUE_KEYS:
+            continue
         if key in _SCHEMA_NAME_MAPS and isinstance(value, dict):
             children: Iterable[Any] = value.values()
         elif isinstance(value, list):
@@ -532,7 +596,7 @@ def _strip_numeric_bounds(schema: dict[str, Any]) -> None:
             children = (value,)
         for child in children:
             if isinstance(child, dict):
-                _strip_numeric_bounds(child)
+                _prune_to_supported_keys(child)
 
 
 def _bedrock_wire_response_format(response_format: Any) -> Any:
@@ -547,7 +611,7 @@ def _bedrock_wire_response_format(response_format: Any) -> Any:
     class, because each litellm transformation knows its own schema dialect
     (vertex deliberately derives a compact ``$ref`` schema from the class that a
     pre-converted strict dict would deny it). A shape carrying no schema —
-    ``{"type": "json_object"}``, say — has nothing to strip and goes out as it
+    ``{"type": "json_object"}``, say — has nothing to prune and goes out as it
     came.
     """
     if isinstance(response_format, type) and issubclass(response_format, BaseModel):
@@ -560,7 +624,7 @@ def _bedrock_wire_response_format(response_format: Any) -> Any:
     schema = nested.get("schema") if isinstance(nested, Mapping) else None
     if not isinstance(schema, dict):
         return response_format
-    _strip_numeric_bounds(schema)
+    _prune_to_supported_keys(schema)
     return converted
 
 
@@ -641,6 +705,9 @@ def _rejects_temperature(exc: Exception) -> bool:
     msg = str(exc).lower()
     return "temperature" in msg and (
         "does not support" in msg
+        # Bedrock, for a model litellm's capability map does not know yet:
+        # "This model doesn't support the temperature field".
+        or "doesn't support" in msg
         or "unsupported value" in msg
         or "only the default" in msg
         # Anthropic, with extended thinking on: "`temperature` may only be set to
@@ -672,6 +739,33 @@ litellm.drop_params = True
 litellm.suppress_debug_info = True
 
 
+class _SchemaMode(Enum):
+    """The rung of the structured-output ladder one model stands on.
+
+    One dict entry per model, so a model can never be in two modes at once —
+    the ladder's rungs are mutually exclusive by construction, not by
+    hand-kept-disjoint sets. ``SCHEMA_EXPRESSIBLE`` is schema mode plus the
+    knowledge that the ``response_format`` we send carries a JSON Schema, so
+    the tool rung exists to be stepped down onto.
+    """
+
+    SCHEMA = "schema"  # response_format, exactly as the engine sent it
+    SCHEMA_EXPRESSIBLE = "schema-expressible"  # schema mode, tool rung known
+    TOOL = "tool"  # the schema as a forced tool call
+    NONE = "none"  # prompt-instructed JSON only
+
+
+# One rung down the ladder. SCHEMA steps straight to the floor: without a
+# seen schema there is no tool call to build, and pretending the rung exists
+# would leave the model sending the shape the engine just rejected.
+_SCHEMA_STEP_DOWN = {
+    _SchemaMode.SCHEMA: _SchemaMode.NONE,
+    _SchemaMode.SCHEMA_EXPRESSIBLE: _SchemaMode.TOOL,
+    _SchemaMode.TOOL: _SchemaMode.NONE,
+    _SchemaMode.NONE: _SchemaMode.NONE,
+}
+
+
 class LiteLLMProvider:
     """ProviderClient backed by litellm with retry and optional fallback."""
 
@@ -680,13 +774,23 @@ class LiteLLMProvider:
         *,
         model: str = "",
         fallback_model: str | None = None,
+        route: str = "",
         effort_override_supported: bool = True,
+        effort_levels: frozenset[str] | None = None,
+        default_effort: str | None = None,
+        raised_ceiling: int | None = None,
         **default_opts: Any,
     ) -> None:
         if "prompt_cache" in default_opts:
             raise TypeError("prompt_cache was removed; prompt caching is always enabled")
         self.model = model
         self.fallback_model = fallback_model
+        # The litellm route prefix the factory resolved `model` under (e.g.
+        # "anthropic"), so a caller naming a different slot's raw model — the
+        # triage or reflect model — is routed the same way. Empty for a
+        # directly-built instance, which keeps its pinned model (see
+        # `_resolve_model`).
+        self._route = route
         # Whether this model's capability entry will actually carry a
         # `reasoning_effort` we invent for a step-down retry. Defaults True and
         # is only ever set False when litellm's map POSITIVELY omits the param:
@@ -694,23 +798,33 @@ class LiteLLMProvider:
         # that truncate on reasoning, so silence has to mean "try it" or the
         # retry would be withheld from the models it exists for.
         self._effort_override_supported = effort_override_supported
+        # Which efforts litellm's map says this model accepts, and the one it
+        # reasons at by default — the step-down and the off switch only ever
+        # land on a level the model takes, and never on its own default. None
+        # for either means the map said nothing, and the ladder is exactly what
+        # it was before the map described the model: the same fail-open rule as
+        # the flag above, for the same reason. Steers those two retries only;
+        # nothing here reaches a healthy call's request.
+        self._effort_levels = effort_levels
+        self._default_effort = default_effort
+        # The higher `max_tokens` one retry may use, set by the factory only
+        # when the ceiling in `default_opts` is its own default. None: the user
+        # chose the ceiling (or there is none), so it is never raised.
+        self._raised_ceiling = raised_ceiling
         self.default_opts: dict[str, Any] = default_opts
-        # Models that have proved they won't take response_format — either by
-        # 400ing on it or by decoding it to nothing (see _call). Their later
-        # calls skip it up front instead of paying a wasted round-trip first.
-        #
-        # Keyed by MODEL, not by provider instance. One instance serves the
-        # primary and the fallback, and the triage/review/reflect slots share
-        # its credentials, so an instance-wide flag let a rejection by any one
-        # of them silently downgrade the others to prompt-instructed JSON —
-        # a quality regression on the strong model triggered by a model it
-        # never ran.
-        self._schema_dropped: set[str] = set()
-        # Models whose schema now travels as a forced tool call instead (see
-        # `_schema_tool_kwargs`). Disjoint from `_schema_dropped`: this set is
-        # enforcement preserved by another mechanism, that one is enforcement
-        # given up. Keyed by MODEL for the same reason.
-        self._schema_tool: set[str] = set()
+        # Where each model's structured output stands on the ladder (see
+        # `_SchemaMode`): enforcement preserved by another mechanism, or given
+        # up. A learned fact about the MODEL that routes its later calls, never
+        # a report of what a review lost: that rides each call's result
+        # (`ProviderResult.schema_dropped`), because this instance outlives any
+        # one review and is shared by every review in the process. Keyed by
+        # MODEL, not by provider instance. One instance serves
+        # the primary and the fallback, and the triage/review/reflect slots
+        # share its credentials, so an instance-wide flag let a rejection by
+        # any one of them silently downgrade the others to prompt-instructed
+        # JSON — a quality regression on the strong model triggered by a model
+        # it never ran.
+        self._schema_modes: dict[str, _SchemaMode] = {}
         # What each model's route takes, as litellm's per-route list answers it
         # (see `_honour_route_schema_support`): None for a route the lookup
         # could not name. A memo of the LOOKUP only — the decision it feeds is
@@ -718,12 +832,28 @@ class LiteLLMProvider:
         # first call is still being shaped derives the same answer for itself
         # instead of reading a marker the sibling set before it finished.
         self._route_params: dict[str, frozenset[str] | None] = {}
+        # Whether each model's route turns a json_schema into a prompt (see
+        # `_route_prompts_schema`). A memo of the lookup only, like the one above.
+        self._schema_prompted: dict[str, bool] = {}
         self._rejected_params: dict[str, set[str]] = {}
+        # Whether the factory withheld the configured `temperature` before this
+        # client existed (see `note_withheld_temperature`): a build-time fact
+        # about every call this instance makes, so each one reports it.
+        self._temperature_withheld = False
+        # Models whose lost temperature has been logged, so the warning fires
+        # once per model rather than once per lens. Logging only: what a call
+        # lost is reported on its own result, never read back from here.
+        self._temperature_announced: set[str] = set()
+        # Memo of the drop lookup, keyed by what decides it (route, value, effort).
+        self._temperature_reach: dict[tuple[str, str, str], bool] = {}
         # Memoized supports-cache-control answers: the review fans out many
         # completions on the same model string, and the capability lookup is a
         # pure function of it. Instance-scoped (not lru_cache) so tests that
         # patch the litellm lookup stay isolated.
         self._cache_capable: dict[str, bool] = {}
+        # Memoized per-model minimum cacheable prefix, looked up only for a
+        # model on a breakpoint route (same reasoning as the memo above).
+        self._cache_min_tokens: dict[str, int] = {}
 
     def _honour_route_schema_support(self, model: str, kwargs: dict[str, Any]) -> None:
         """Choose the schema mechanism the ROUTE takes before the first request.
@@ -732,9 +862,9 @@ class LiteLLMProvider:
         400 naming the field, an empty body. A third case leaves none: litellm
         runs with ``drop_params``, which strips every OpenAI-vocabulary param a
         route's own supported-params list omits, silently, before the request
-        goes out. The zai route lists ``tools`` but not ``response_format``, so
-        the schema vanished on the wire, the model answered prose, and this
-        adapter still reported enforcement was on.
+        goes out. A route that lists ``tools`` but not ``response_format`` (as
+        the zai route did before litellm 1.109) makes the schema vanish on the
+        wire while this adapter still reports enforcement was on.
 
         So the same list litellm consults is consulted here first: a route that
         omits ``response_format`` but takes ``tools`` gets the schema as the
@@ -744,32 +874,53 @@ class LiteLLMProvider:
         schema on: the request-level recoveries still cover it, and a capability
         lookup must never cost enforcement on a route that would have taken it.
 
-        The lookup is memoised per model; the decision is not. The lens fan-out
-        calls this concurrently on one instance, and a "probed" marker set
-        before the outcome was recorded let a second lens skip the probe, find
-        neither set populated yet, and send the schema litellm then dropped. Each
-        call deriving its own answer from the same list cannot race: the sets
-        the outcome lands in are idempotent, and the announcements fire once.
-        A model that has since given the schema up entirely keeps that: the
-        route's list must not re-enable a tool the route already refused.
+        Listing ``response_format`` is not the same as enforcing the schema.
+        Some routes keep the field but rewrite a json_schema into
+        ``{"type": "json_object"}`` plus a schema prompt for any model litellm
+        does not flag ``supports_response_schema`` (zai since litellm 1.109;
+        vertex for its OpenAPI-form Gemini schema). The model is then asked,
+        not held, to answer in shape, and nothing reports it. Such a route that
+        takes ``tools`` gets the forced tool call too (see
+        :func:`_route_prompts_schema`); one without ``tools`` keeps litellm's
+        prompt fallback, which is still more than nothing.
+
+        The lookup is memoised per model; the decision is not: the lens fan-out
+        calls this concurrently on one instance, and a lens that arrived while a
+        sibling's first call was still being shaped must derive the same answer
+        for itself rather than read a half-recorded marker. Each call deriving
+        its own answer from the same list cannot race: the mode it lands in is
+        idempotent, and the announcements fire once. A model that has since
+        given the schema up entirely keeps that: the route's list must not
+        re-enable a tool the route already refused.
         """
-        if kwargs.get("response_format") is None or model in self._schema_dropped:
+        if kwargs.get("response_format") is None or self._mode_of(model) is _SchemaMode.NONE:
             return
         if model not in self._route_params:
             self._route_params[model] = _supported_params(model)
         supported = self._route_params[model]
-        if supported is None or "response_format" in supported:
+        if supported is None:
+            return
+        if "response_format" in supported:
+            if "tools" in supported and self._prompts_schema(model):
+                self._use_schema_tool(model, kwargs)
             return
         if "tools" in supported and self._use_schema_tool(model, kwargs):
             return
-        self._disable_response_format(model, "route-unsupported")
+        self._set_schema_mode(model, _SchemaMode.NONE, "route-unsupported")
         self._strip_schema(kwargs)
+
+    def _prompts_schema(self, model: str) -> bool:
+        """Memoised :func:`_route_prompts_schema`, asked only of a route that
+        lists ``response_format`` and ``tools``."""
+        if model not in self._schema_prompted:
+            self._schema_prompted[model] = _route_prompts_schema(model)
+        return self._schema_prompted[model]
 
     def input_budget(self) -> int | None:
         """How many prompt tokens this provider's model can take, or None.
 
-        Adapter-only, feature-detected by the engine like ``escalate_model``:
-        the engine's batching budget (``max_input_tokens``) defaults to a flat
+        Part of ``SupportsRecovery``, beside ``escalate_model``: the engine's
+        batching budget (``max_input_tokens``) defaults to a flat
         number, and this is what lets it fit that default to the model instead
         of learning the window from a refused prompt — or, on ollama, never
         learning it at all, because the server silently truncates to ``num_ctx``.
@@ -781,6 +932,12 @@ class LiteLLMProvider:
         subtracted, because the backends reserve it: prompt plus ``max_tokens``
         must fit the window. None when the map has never heard of the model or
         records no window for it — "no opinion", so the engine keeps its default.
+
+        A ceiling that fills the whole window (ollama's ``num_ctx`` 8192 under
+        the default 16,384 ``max_tokens``) is a misconfiguration, not "no
+        opinion": answering None there let the engine keep its 100k default and
+        send 100k-token batches into an 8k window. Half the window is the cap
+        instead, with a warning naming both numbers.
         """
         window: Any = self.default_opts.get("num_ctx")
         if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
@@ -789,32 +946,39 @@ class LiteLLMProvider:
             return None
         ceiling = self.default_opts.get("max_tokens")
         reserve = ceiling if isinstance(ceiling, int) and not isinstance(ceiling, bool) else 0
-        return max(0, window - max(0, reserve)) or None
-
-    def _disable_response_format(self, model: str, why: str) -> None:
-        """Record — and announce — that *model* will not take the schema.
-
-        Announced because the consequence is invisible otherwise: every later
-        call for this model falls back to prompt-instructed JSON, and a model
-        that then answers in prose surfaces as "every review lens returned
-        unparseable output" with nothing connecting the two. This repo already
-        holds itself to that rule for every other param (``provider.factory``
-        names the ones litellm's map says will be discarded); the schema drop
-        was the one exemption.
-
-        Once per model, not once per lens: the fan-out sends the same shape N
-        times and N identical warnings would bury the one that matters.
-        """
-        if model in self._schema_dropped:
-            return
-        self._schema_dropped.add(model)
-        # Tool mode was enforcement; giving up on the schema retires it too.
-        self._schema_tool.discard(model)
+        spare = int(window) - max(0, reserve)
+        if spare > 0:
+            return spare
         _log.warning(
-            "structured output disabled for this model — later calls send "
-            "prompt-instructed JSON only, which a weaker model may not honour",
-            extra={"model": model, "reason": why},
+            "max_tokens fills the model's context window; capping the prompt at half of it",
+            extra={"max_tokens": reserve, "window": window},
         )
+        return int(window) // 2
+
+    def _mode_of(self, model: str) -> _SchemaMode:
+        """The rung *model* stands on; a model never seen is still in schema mode."""
+        return self._schema_modes.get(model, _SchemaMode.SCHEMA)
+
+    def _set_schema_mode(self, model: str, mode: _SchemaMode, why: str) -> bool:
+        """Move *model* to *mode*; True when the rung actually changed.
+
+        The floor is announced because the consequence is invisible otherwise:
+        every later call for this model falls back to prompt-instructed JSON,
+        and a model that then answers in prose surfaces as "every review lens
+        returned unparseable output" with nothing connecting the two. Once per
+        model, not once per lens: the fan-out sends the same shape N times and
+        N identical warnings would bury the one that matters.
+        """
+        if self._mode_of(model) is mode:
+            return False
+        self._schema_modes[model] = mode
+        if mode is _SchemaMode.NONE:
+            _log.warning(
+                "structured output disabled for this model — later calls send "
+                "prompt-instructed JSON only, which a weaker model may not honour",
+                extra={"model": model, "reason": why},
+            )
+        return True
 
     def _use_schema_tool(self, model: str, kwargs: dict[str, Any]) -> bool:
         """Swap this request's ``response_format`` for the equivalent tool call.
@@ -825,9 +989,10 @@ class LiteLLMProvider:
         the real downgrade.
 
         Announced at info, not warning, precisely because it is *not* the
-        downgrade ``_disable_response_format`` announces: the model is still held
-        to the schema, just through the mechanism its route implements. Once per
-        model, like that warning — the lens fan-out sends the same shape N times.
+        downgrade the floor announcement warns about: the model is still held
+        to the schema, just through the mechanism its route implements. Once
+        per model, like that warning — the lens fan-out sends the same shape
+        N times.
         """
         tools = kwargs.get("tools")
         if tools is not None and not _is_schema_tool(tools):
@@ -839,14 +1004,43 @@ class LiteLLMProvider:
             return False
         kwargs.pop("response_format", None)
         kwargs.update(tool_kwargs)
-        if model not in self._schema_tool:
-            self._schema_tool.add(model)
+        if self._set_schema_mode(model, _SchemaMode.TOOL, "tool"):
             _log.info(
                 "structured output sent as a forced tool call for this model — "
                 "the schema is still enforced",
                 extra={"model": model},
             )
         return True
+
+    def _demote_schema(self, model: str, why: str) -> None:
+        """Step *model*'s structured output down ONE rung, with no request in hand.
+
+        The request-shaped triggers demote by rewriting ``kwargs`` — a rejected
+        ``response_format`` becomes the forced tool call, an empty reply under
+        the tool call gives the schema up. This one is asked by the ENGINE, which
+        holds no request: it has parsed a reply that arrived well-formed and
+        turned out not to be findings, and that is a fact only it can see.
+
+        The ladder is the same either way, which is the whole point of routing it
+        here. Marking the model for tool mode is enough to demote it: the next
+        ``_call`` reads the mode and swaps the schema over before the request
+        goes out. Going straight to the floor instead would let one unparseable
+        reply on one lens cost enforcement for every later call of the run,
+        including the mechanism that reply was never produced under.
+
+        The rung has to exist, though. A ``response_format`` carrying no JSON
+        Schema cannot become a tool, so for a model that has only ever sent one
+        of those the tool mode would be a no-op and the model would keep sending
+        the shape the engine just rejected — the floor is the honest answer
+        there (see `_SCHEMA_STEP_DOWN`).
+        """
+        if self._set_schema_mode(model, _SCHEMA_STEP_DOWN[self._mode_of(model)], why):
+            if self._mode_of(model) is _SchemaMode.TOOL:
+                _log.info(
+                    "structured output stepped down to a forced tool call for this model — "
+                    "the schema is still enforced",
+                    extra={"model": model, "reason": why},
+                )
 
     @staticmethod
     def _strip_schema(kwargs: dict[str, Any]) -> None:
@@ -862,7 +1056,7 @@ class LiteLLMProvider:
             kwargs.pop("tool_choice", None)
 
     def drop_response_format(self, model: str, why: str) -> None:
-        """Stop sending the schema for *model* — asked by the engine, not inferred.
+        """Step *model*'s structured output down a rung — asked by the engine.
 
         The two existing triggers are things the adapter can see for itself: a
         400 naming the param, and schema mode decoding to an empty string. The
@@ -870,17 +1064,37 @@ class LiteLLMProvider:
         and well-formed on the wire, and turns out not to be findings. Only the
         engine parses, so only the engine knows.
 
-        Hence the first engine→adapter *setter*, where ``schema_dropped`` and
-        ``lower_reasoning_effort`` are read-only probes. It stays off the frozen
-        ``ProviderClient`` port for the same reason they do: the engine
-        feature-detects it, and an adapter that cannot honour it simply never
-        remembers.
+        It steps down rather than stopping outright (see :meth:`_demote_schema`),
+        because the engine's evidence is against the mechanism that produced the
+        reply, not against enforcement itself. The name is unchanged: the engine
+        calls this method by it (``SupportsRecovery``), and what the engine
+        means — "stop trusting this schema mode" — is exactly what a demotion
+        does.
+
+        The one engine→adapter *setter* among the recovery steps, where
+        ``sends_response_format`` and ``lower_reasoning_effort`` are read-only.
+        It stays off the frozen ``ProviderClient`` port for the same reason they
+        do: an adapter that cannot honour it simply never remembers.
 
         Keyed exactly as ``complete`` resolves the model, so the entry matches
         the one ``_call`` looks up — a factory-built provider carries the
         prefixed litellm string, and the engine only knows ``cfg.model``.
         """
-        self._disable_response_format(self.model or model, why)
+        self._demote_schema(self._resolve_model(model), why)
+
+    def _resolve_model(self, model: str) -> str:
+        """The litellm model string a caller's raw *model* names.
+
+        One instance serves the triage, review and reflect slots on one route,
+        and each caller passes its slot's raw ``cfg`` name. A factory-built
+        provider routes that name exactly as the factory routed the primary, so
+        the primary's own name lands on the pinned string and a different slot's
+        model is the one actually called. No name — or no route, on an instance
+        built without the factory — keeps the pinned model.
+        """
+        if model and self._route:
+            return f"{self._route}/{model}"
+        return self.model or model
 
     def sends_response_format(self, model: str) -> bool:
         """Whether a call for *model* would actually carry the schema.
@@ -894,18 +1108,120 @@ class LiteLLMProvider:
 
         Keyed as ``complete`` resolves the model, like ``drop_response_format``.
         """
-        return (self.model or model) not in self._schema_dropped
+        return self._mode_of(self._resolve_model(model)) is not _SchemaMode.NONE
 
-    def schema_dropped(self) -> bool:
-        """Whether any model lost ``response_format`` during this run.
+    def note_withheld_temperature(self, model: str, why: str) -> None:
+        """Record a temperature withheld before a call was ever made.
 
-        Adapter-only, beyond the frozen ``ProviderClient`` port, like
-        ``lower_reasoning_effort`` above: the engine feature-detects it so it can
-        name the downgrade in the review notice when calls also failed. A port
-        method would oblige every fake and every future adapter to answer a
-        question only this one can.
+        The factory's public way to say so: a temperature withheld at build
+        time (Claude under extended thinking) never rides a request, so no
+        request could show it missing. From here on every call this instance
+        makes reports ``temperature_dropped`` on its result, like a temperature
+        the route stripped. Adapter-only, beyond the frozen ``ProviderClient``
+        port: only the factory that built this client calls it.
         """
-        return bool(self._schema_dropped)
+        self._temperature_withheld = True
+        self._announce_temperature_drop(model, why)
+
+    def _degradation(
+        self,
+        model: str,
+        kwargs: Mapping[str, Any],
+        *,
+        schema_asked: bool,
+        temperature_asked: bool,
+    ) -> dict[str, bool]:
+        """What the call just made to *model* lost on the way, for its result.
+
+        Read off *kwargs* after the call, because every recovery rewrites that
+        one dict in place: what it holds now is the last request that went out.
+        The schema counts as kept while a forced tool call carries it. Per call,
+        never per instance, so two reviews sharing this client each hear only
+        about their own calls.
+        """
+        schema_dropped = (
+            schema_asked
+            and kwargs.get("response_format") is None
+            and not _is_schema_tool(kwargs.get("tools"))
+        )
+        if temperature_asked:
+            temperature_dropped = "temperature" not in kwargs or self._temperature_stripped(
+                model, kwargs
+            )
+        else:
+            temperature_dropped = self._temperature_withheld
+        return {"schema_dropped": schema_dropped, "temperature_dropped": temperature_dropped}
+
+    def _safe_degradation(
+        self,
+        model: str,
+        kwargs: Mapping[str, Any],
+        *,
+        schema_asked: bool,
+        temperature_asked: bool,
+    ) -> dict[str, bool]:
+        """:meth:`_degradation`, but never the reason a call fails.
+
+        It runs on both the success and the failure path of every call. It only
+        discloses, so a lookup that breaks reports nothing lost (logged at
+        debug) rather than turning a good answer into an error, or replacing a
+        provider's real error with its own.
+        """
+        try:
+            return self._degradation(
+                model, kwargs, schema_asked=schema_asked, temperature_asked=temperature_asked
+            )
+        except Exception:  # noqa: BLE001 — disclosure must never fail or mask a call
+            _log.debug("could not tell what this call lost", exc_info=True)
+            return {"schema_dropped": False, "temperature_dropped": False}
+
+    def _temperature_stripped(self, model: str, kwargs: Mapping[str, Any]) -> bool:
+        """Whether litellm will strip this request's ``temperature``.
+
+        Read-only on *kwargs*: this discloses, it never changes what is sent.
+        Memoised on the three things the answer depends on, because the lens
+        fan-out sends the same shape many times and the effort can change
+        mid-run (the step-down retries), which can change the answer.
+        """
+        temperature = kwargs.get("temperature")
+        if temperature is None:
+            return False
+        effort = kwargs.get("reasoning_effort")
+        key = (model, repr(temperature), repr(effort))
+        if key not in self._temperature_reach:
+            self._temperature_reach[key] = _litellm_drops_temperature(model, temperature, effort)
+        if self._temperature_reach[key]:
+            self._announce_temperature_drop(model, "route-unsupported")
+        return self._temperature_reach[key]
+
+    def _announce_temperature_drop(self, model: str, why: str) -> None:
+        """Log, once per model, a temperature that never arrived."""
+        if model in self._temperature_announced:
+            return
+        self._temperature_announced.add(model)
+        _log.warning(
+            "configured temperature not sent to this model — reviews may not be reproducible",
+            extra={"model": model, "reason": why},
+        )
+
+    def raise_output_ceiling(self) -> tuple[int, dict[str, Any]] | None:
+        """Default output ceiling and per-call opts for one retry above it.
+
+        ``None`` when the user configured ``max_tokens`` (including ``0``), or the
+        route has no default ceiling to raise. Consulted only after a
+        reasoning-bound truncation, so a healthy call never sends it.
+
+        The primary is named as the override so that a refused limit (a smaller
+        output cap, a prepaid balance that cannot cover the reservation) comes
+        back to the engine, which still has a lower effort to try, instead of
+        switching to the fallback model.
+        """
+        if self._raised_ceiling is None:
+            return None
+        return self.default_opts["max_tokens"], {
+            "max_tokens": self._raised_ceiling,
+            "model_override": self.model,
+        }
 
     def lower_reasoning_effort(self) -> dict[str, Any] | None:
         """Per-call opts that step this provider's reasoning effort down one level.
@@ -915,13 +1231,20 @@ class LiteLLMProvider:
         be moved down from.
 
         With NO effort configured the step is to ``_EFFORT_FLOOR`` rather than
-        nowhere. That case used to answer ``None`` — to keep a run that never set
-        an effort sending byte-identical requests — but it is the very
-        configuration that produces this failure: a model reasoning at its own
-        default is the one that spends a whole output ceiling thinking, and
-        answering ``None`` left it the only model with no lever at all. The
-        byte-identical guarantee is unaffected, because this is consulted ONLY
-        after a reasoning-bound truncation: a healthy call never reaches here.
+        nowhere: a model reasoning at its own default is the very one that
+        spends a whole output ceiling thinking, and answering ``None`` there
+        would leave it the only model with no lever at all. The byte-identical
+        guarantee is unaffected, because this is consulted ONLY after a
+        reasoning-bound truncation: a healthy call never reaches here.
+
+        Where litellm's map declares the efforts this model accepts, the step
+        skips the rungs it refuses — gpt-5.5 takes `none` but not `minimal`, so
+        `low` steps to off — since a refused level is a 400, or under
+        ``drop_params`` the failed request re-sent and billed twice. And where
+        the map knows the model's default, the unconfigured step lands strictly
+        below it: `low` from a model already reasoning at `low` is that same
+        identical request. A model the map does not describe steps exactly as
+        the plain ladder says.
 
         Adapter-only, beyond the frozen ``ProviderClient`` port, and deliberately
         so: the effort lives in one of two provider-shaped places — a flat
@@ -935,22 +1258,65 @@ class LiteLLMProvider:
         resolved, and returned as an override rather than mutated in place: this
         is one retry's request, not a new setting for the rest of the run.
         """
+        return self._effort_override(
+            lambda current: _step_down(current, self._effort_levels, self._default_effort)
+        )
+
+    def disable_reasoning(self) -> dict[str, Any] | None:
+        """Per-call opts that switch this provider's reasoning off entirely.
+
+        The rung below :meth:`lower_reasoning_effort`, for a model whose thinking
+        is a switch rather than a dial: some models spend the whole output
+        ceiling thinking at every graded level, and only ``none`` moves them.
+        Consulted by the engine ONLY after a step-down retry was itself
+        reasoning-bound, so a healthy call — and a model the step-down does
+        fix — never sends it.
+
+        ``None`` when there is nothing to switch: reasoning already off, or a flat
+        route whose capability map would strip the param and re-send the request
+        that just failed. ``default`` is not the bottom of anything, so it CAN be
+        switched off — off is a position, not a step down from one. Also ``None``
+        where litellm's map declares this model's efforts without `none` (azure's
+        gpt-5 cannot think less than `minimal`), and with nothing configured on a
+        model whose map default already is off: either way the request would be
+        refused or would be the one that just failed.
+
+        Same shape rules as the step-down (flat ``reasoning_effort``, or the nested
+        ``reasoning`` object for OpenRouter), and an override rather than a
+        mutation, for the same reasons.
+        """
+        return self._effort_override(
+            lambda current: _switch_off(current, self._effort_levels, self._default_effort)
+        )
+
+    def _effort_override(self, choose: Callable[[str | None], str | None]) -> dict[str, Any] | None:
+        """Build one retry's effort override in this provider's own shape.
+
+        *choose* maps the configured effort (``None`` when nothing is
+        configured) to the level to send, or ``None`` for "nothing to send".
+        The shape is decided here, once, for both the step-down and the off
+        switch. Which levels the model accepts is *choose*'s business, not
+        this method's.
+        """
         flat = self.default_opts.get("reasoning_effort")
         if isinstance(flat, str):
-            lower = _one_level_lower(flat)
-            return {"reasoning_effort": lower} if lower else None
+            target = choose(flat)
+            return {"reasoning_effort": target} if target else None
         raw_extra = self.default_opts.get("extra_body")
         extra: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
         nested = extra.get("reasoning")
         if isinstance(nested, dict) and isinstance(nested.get("effort"), str):
-            lower = _one_level_lower(nested["effort"])
-            if not lower:
+            target = choose(nested["effort"])
+            if not target:
                 return None
             # The whole extra_body is replaced, not deep-merged: `complete` merges
             # per-call opts over the defaults a key at a time, so a partial
             # extra_body here would drop every other key it carries.
-            return {"extra_body": {**extra, "reasoning": {**nested, "effort": lower}}}
-        # Nothing configured in either shape, so the floor picks its own shape —
+            return {"extra_body": {**extra, "reasoning": {**nested, "effort": target}}}
+        target = choose(None)
+        if not target:
+            return None
+        # Nothing configured in either shape, so the override picks its own shape —
         # from the ROUTE, never from whether `extra_body` happens to exist, which
         # a caller may set for any unrelated provider option.
         #
@@ -961,19 +1327,19 @@ class LiteLLMProvider:
         # way. A flat param there would be dropped and the retry would fail
         # identically. OpenRouter takes the nested object regardless of model.
         if self.model.startswith(_OPENROUTER_PREFIX):
-            return {"extra_body": {**extra, "reasoning": {"effort": _EFFORT_FLOOR}}}
+            return {"extra_body": {**extra, "reasoning": {"effort": target}}}
         # Flat param, so `drop_params` gets a say. A route whose capability entry
-        # omits it would have the floor stripped and re-send the request that
+        # omits it would have the override stripped and re-send the request that
         # just failed — billed twice for one answer. Report the original failure
         # instead; the engine already stops when this answers None.
         if not self._effort_override_supported:
             return None
-        return {"reasoning_effort": _EFFORT_FLOOR}
+        return {"reasoning_effort": target}
 
     def escalate_model(self) -> str | None:
         """The resolved fallback model, for a caller that owns the escalation.
 
-        Feature-detected from the engine exactly as ``lower_reasoning_effort`` is,
+        Part of ``SupportsRecovery`` exactly as ``lower_reasoning_effort`` is,
         and off the frozen :class:`ProviderClient` port for the same reason: which
         litellm model string a configured fallback resolves to is adapter
         knowledge, and a provider that has no second model should simply not
@@ -983,7 +1349,7 @@ class LiteLLMProvider:
         asks whether an escalation is on offer, then spends it — rather than
         re-billing the primary to reach the adapter's own fallback branch.
         """
-        return self.fallback_model
+        return None if self.fallback_model == self.model else self.fallback_model
 
     def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
         # Adapter-owned options, popped BEFORE the merge so neither can reach
@@ -994,8 +1360,7 @@ class LiteLLMProvider:
         merged = {**self.default_opts, **opts}
         merged.setdefault("timeout", CLOUD_TIMEOUT)
         # We own retries (tenacity, below). Disable litellm's own retry loop so a
-        # failure isn't ground through two stacked backoff layers — the doubling
-        # that helped a quota error run ~13 min before it surfaced.
+        # failure isn't ground through two stacked backoff layers.
         merged.setdefault("num_retries", 0)
         # Sticky-routing / cache-routing hint, keyed on the shared prefix.
         # OpenRouter pins a conversation to one provider endpoint to keep its
@@ -1005,15 +1370,17 @@ class LiteLLMProvider:
         # requests, so one param serves both; drop_params strips it elsewhere.
         if "prompt_cache_key" not in merged:
             merged["prompt_cache_key"] = _prefix_cache_key(messages)
-        # A factory-built provider carries the resolved litellm model string
-        # (e.g. "ollama/qwen3:27b"); prefer it over the caller's raw cfg.model.
-        # An explicit override outranks both: it is the caller naming a model
-        # this adapter resolved for it, which is the escalation below run early.
-        effective_model = model_override or self.model or model
+        # The caller's raw cfg name, routed as the factory routed the primary
+        # (see `_resolve_model`). An explicit override outranks it: it is the
+        # caller naming a model this adapter resolved for it, which is the
+        # escalation below run early.
+        effective_model = model_override or self._resolve_model(model)
         try:
             return self._complete_with_retry(messages, effective_model, **merged)
         except Exception as exc:
-            if self.fallback_model is None:
+            # Triage and reflection may already be using the fallback even when
+            # the review model differs. Don't give that same call a second budget.
+            if self.fallback_model is None or self.fallback_model == effective_model:
                 raise
             if model_override is not None:
                 # This call IS the escalation. Falling back from it would send the
@@ -1040,29 +1407,34 @@ class LiteLLMProvider:
             # bill, not just its own part of it.
             spent = attempts_of(exc)
             spent_cost = getattr(exc, "cost_usd", None)
+            # What the primary lost travels the same way: its requests went out,
+            # so a schema or temperature they dropped was this call's loss too.
+            primary_schema = schema_dropped_on(exc)
+            primary_temperature = temperature_dropped_on(exc)
             try:
                 result = self._complete_with_retry(messages, self.fallback_model, **merged)
             except BaseException as fallback_exc:
                 stamp_attempts(fallback_exc, spent + attempts_of(fallback_exc))
-                fallback_cost = getattr(fallback_exc, "cost_usd", None)
-                if spent_cost is not None or fallback_cost is not None:
+                stamp_degradation(
+                    fallback_exc,
+                    schema_dropped=primary_schema or schema_dropped_on(fallback_exc),
+                    temperature_dropped=primary_temperature or temperature_dropped_on(fallback_exc),
+                )
+                fallback_cost = _merged_cost(spent_cost, getattr(fallback_exc, "cost_usd", None))
+                if fallback_cost is not None:
                     # setattr via a named constant, not an attribute assignment:
                     # the target is typed BaseException (the same reason
                     # models.stamp_attempts sets rather than assigns).
                     with suppress(Exception):
-                        setattr(
-                            fallback_exc,
-                            _COST_ATTR,
-                            sum(cost for cost in (spent_cost, fallback_cost) if cost is not None),
-                        )
+                        setattr(fallback_exc, _COST_ATTR, fallback_cost)
                 raise
-            merged_cost: float | None = None
-            if spent_cost is not None or result.cost_usd is not None:
-                merged_cost = sum(
-                    cost for cost in (spent_cost, result.cost_usd) if cost is not None
-                )
             return result.model_copy(
-                update={"attempts": result.attempts + spent, "cost_usd": merged_cost}
+                update={
+                    "attempts": result.attempts + spent,
+                    "cost_usd": _merged_cost(spent_cost, result.cost_usd),
+                    "schema_dropped": primary_schema or result.schema_dropped,
+                    "temperature_dropped": primary_temperature or result.temperature_dropped,
+                }
             )
 
     def _complete_with_retry(
@@ -1089,6 +1461,11 @@ class LiteLLMProvider:
             nonlocal attempts
             attempts += 1
 
+        # What the caller asked for, before any recovery rewrites `kwargs`: the
+        # result reports what of it never reached the model (see _degradation).
+        schema_asked = kwargs.get("response_format") is not None
+        temperature_asked = "temperature" in kwargs
+
         # Attempts share one deadline derived from the per-request timeout (the
         # fallback model, when configured, gets its own fresh budget — it is a
         # separate recovery path, not another attempt).
@@ -1113,53 +1490,25 @@ class LiteLLMProvider:
             # refuses) the schema, so don't pay the wasted round-trip again —
             # apply either up front.
             self._honour_route_schema_support(model, kwargs)
+            if (
+                self._mode_of(model) is _SchemaMode.SCHEMA
+                and _json_schema_of(kwargs.get("response_format")) is not None
+            ):
+                # The tool rung exists for this model from now on; a model
+                # already past schema mode keeps the rung it stands on.
+                self._set_schema_mode(model, _SchemaMode.SCHEMA_EXPRESSIBLE, "expressible")
             for param in self._rejected_params.get(model, ()):
                 kwargs.pop(param, None)
-            if model in self._schema_dropped:
+            mode = self._mode_of(model)
+            if mode is _SchemaMode.NONE:
                 self._strip_schema(kwargs)
-            elif model in self._schema_tool:
+            elif mode is _SchemaMode.TOOL:
                 self._use_schema_tool(model, kwargs)
             result = self._raw_completion(model, messages, kwargs, count_request)
-            # An empty completion is never a valid answer: a lens that found
-            # nothing still owes `{"findings": []}`. So retry once, whatever the
-            # request carried.
-            #
-            # Some grammar-constrained backends (notably LM Studio fronting a
-            # "thinking" model like qwen3.x) return EMPTY content under a
-            # response_format JSON schema — the schema decoder yields nothing. A
-            # route that accepts `tools` and then ignores them is the same dead
-            # end (nothing in the content, no tool call to read instead). Where
-            # the request carried one, the schema is the first suspect, so it is
-            # dropped before the retry and remembered so later calls skip it.
-            #
-            # Where it carried no schema the retry still happens, and used not
-            # to. That left the case with NO recovery anywhere: the engine
-            # cannot reformat an empty body (`repair_findings` returns None on
-            # one) and has no schema left to drop, so the lens failed outright —
-            # seen in the field as "unparseable model output (empty)" on a run
-            # where an earlier call had already disabled structured output. An
-            # empty body carries no evidence that the request was at fault, and
-            # re-issuing it is the only move left.
-            #
-            # One retry, never a loop: `_raw_completion` is called at most twice
-            # here, so a model answering empty twice reports empty rather than
-            # spending a third call.
             if not result.text.strip():
-                # The empty body was still generated and still billed, so its
-                # price rides onto the re-sent attempt's — a call recovered
-                # here must not report only the recovery's cost (the same
-                # rule `attempts` follows for the extra request).
-                spent_cost = result.cost_usd
-                if kwargs.get("response_format") is not None or _is_schema_tool(
-                    kwargs.get("tools")
-                ):
-                    self._disable_response_format(model, "empty-response")
-                    self._strip_schema(kwargs)
-                result = self._raw_completion(model, messages, kwargs, count_request)
-                if spent_cost is not None:
-                    result = result.model_copy(
-                        update={"cost_usd": spent_cost + (result.cost_usd or 0.0)}
-                    )
+                result = self._retry_after_empty_reply(
+                    model, messages, kwargs, result, count_request
+                )
             return result
 
         try:
@@ -1173,8 +1522,61 @@ class LiteLLMProvider:
             stamp_attempts(exc, attempts)
             if _is_unrecoverable(exc):
                 stamp_unrecoverable(exc)
+            # Last, and guarded: disclosure must never displace the real error.
+            stamp_degradation(
+                exc,
+                **self._safe_degradation(
+                    model, kwargs, schema_asked=schema_asked, temperature_asked=temperature_asked
+                ),
+            )
             raise
-        return result.model_copy(update={"attempts": attempts})
+        degraded = self._safe_degradation(
+            model, kwargs, schema_asked=schema_asked, temperature_asked=temperature_asked
+        )
+        return result.model_copy(update={"attempts": attempts, **degraded})
+
+    def _retry_after_empty_reply(
+        self,
+        model: str,
+        messages: list[Message],
+        kwargs: dict[str, Any],
+        result: ProviderResult,
+        count_request: Callable[[], None],
+    ) -> ProviderResult:
+        """Re-send a request whose reply came back empty: once, one rung down.
+
+        An empty completion is never a valid answer: a lens that found nothing
+        still owes `{"findings": []}`. Some grammar-constrained backends return
+        EMPTY content under a response_format JSON schema — the schema decoder
+        yields nothing — and a route that accepts `tools` and then ignores them
+        is the same dead end. Where the request carried a schema it is the
+        first suspect, so the re-send steps the schema down first; where it
+        carried none, the engine has no remedy for an empty body either
+        (`repair_findings` returns None on one), so re-issuing the request is
+        the only move left.
+
+        One re-send, never a loop: a model answering empty twice reports empty
+        rather than spending a third call. The empty body was still billed, so
+        its price rides onto the re-send's, like the extra attempt does.
+        """
+        spent_cost = result.cost_usd
+        # ONE RUNG, not the floor: an empty body is evidence against the
+        # mechanism that was in play, not against structured output as a whole.
+        # The drop is keyed by model on an instance the whole fan-out shares and
+        # is never lifted, so going straight to the floor would cost enforcement
+        # for every later call of the run — and on bedrock it would skip the one
+        # mechanism Converse actually implements.
+        had_schema = kwargs.get("response_format") is not None
+        demoted = had_schema and self._use_schema_tool(model, kwargs)
+        if not demoted and (had_schema or _is_schema_tool(kwargs.get("tools"))):
+            self._set_schema_mode(model, _SchemaMode.NONE, "empty-response")
+            self._strip_schema(kwargs)
+        result = self._raw_completion(model, messages, kwargs, count_request)
+        if spent_cost is not None:
+            result = result.model_copy(
+                update={"cost_usd": _merged_cost(spent_cost, result.cost_usd)}
+            )
+        return result
 
     def _raw_completion(
         self,
@@ -1213,10 +1615,11 @@ class LiteLLMProvider:
     def _drop_rejected_param(self, exc: Exception, model: str, kwargs: dict[str, Any]) -> bool:
         """Strip the one request param *exc* says this model won't take.
 
-        Three params are sent for review quality rather than necessity —
-        ``temperature`` (determinism), ``reasoning_effort`` (a thinking budget)
-        and ``response_format`` (structured output) — and a model that refuses
-        any of them would otherwise fail the whole review over a preference.
+        Four params are sent for review quality rather than necessity —
+        ``temperature`` (determinism), ``reasoning_effort`` (a thinking budget),
+        ``prompt_cache_key`` (a cache-routing hint) and ``response_format``
+        (structured output) — and a model that refuses any of them would
+        otherwise fail the whole review over a preference.
         The refusals are permanent 400s, so the recovery is to drop the param
         and re-send; ``kwargs`` is the dict every later retry of this call
         reuses, so the drop sticks for them too. The effort is judged before
@@ -1235,25 +1638,59 @@ class LiteLLMProvider:
             # own default.
             kwargs.pop("temperature")
             self._rejected_params.setdefault(model, set()).add("temperature")
+            self._announce_temperature_drop(model, "rejected")
+            return True
+        # Sent on every call (see `complete`), and drop_params leaves it on the
+        # `openai/` route, so a strict OpenAI-compatible server ("Extra inputs
+        # are not permitted") would otherwise refuse every lens of the review.
+        if "prompt_cache_key" in kwargs and _rejects_field(exc, "prompt_cache_key"):
+            kwargs.pop("prompt_cache_key")
+            self._rejected_params.setdefault(model, set()).add("prompt_cache_key")
             return True
         # Before the schema branch, deliberately: a refused reasoning effort
         # arrives naming `output_config.effort`, which the schema matcher below
         # would claim — dropping the wrong param and re-sending a request that
         # fails identically, with structured output disabled as collateral.
         if "reasoning_effort" in kwargs and _rejects_reasoning_effort(exc):
-            kwargs.pop("reasoning_effort")
-            self._rejected_params.setdefault(model, set()).add("reasoning_effort")
+            refused = kwargs.pop("reasoning_effort")
+            # A step-down retry sends its own level. Refusing that one says nothing
+            # about the configured level, which later calls must still carry.
+            if self.default_opts.get("reasoning_effort") in (None, refused):
+                self._rejected_params.setdefault(model, set()).add("reasoning_effort")
             return True
         # Both branches remember the outcome for this model's later calls, not
         # just this one: the lens fan-out sends the same shape N times, and
         # without that every one of them pays its own rejected round-trip first.
         if kwargs.get("response_format") is not None and _rejects_response_format(exc):
             if not self._use_schema_tool(model, kwargs):
-                self._disable_response_format(model, "rejected")
+                self._set_schema_mode(model, _SchemaMode.NONE, "rejected")
                 kwargs.pop("response_format")
             return True
+        # The schema is in flight but the refusal names a TOOL field, and there
+        # is no tool of ours on the request — so litellm rewrote the schema into
+        # one of its own. It does that for every bedrock model its capability map
+        # does not flag for native structured output, which is most of them: a
+        # forced ``json_tool_call`` this adapter never sees in ``kwargs``.
+        #
+        # Neither recovery above can fire here: the response_format matcher
+        # does not know the word ``toolConfig``, and ``_is_schema_tool`` is
+        # False because the tool was never ours. Swapping OUR tool in would
+        # re-send the same forced-tool shape the route just refused, at the same
+        # ceiling, so this rung is the floor: prompt-instructed JSON, announced.
+        #
+        # Only when the caller brought no tools. With theirs on the request a
+        # ``toolConfig`` refusal may be about theirs, and guessing would disable
+        # enforcement over someone else's bug.
+        if (
+            kwargs.get("response_format") is not None
+            and kwargs.get("tools") is None
+            and _rejects_tool_config(exc)
+        ):
+            self._set_schema_mode(model, _SchemaMode.NONE, "internal-tool-rejected")
+            self._strip_schema(kwargs)
+            return True
         if _is_schema_tool(kwargs.get("tools")) and _rejects_tool_config(exc):
-            self._disable_response_format(model, "tool-rejected")
+            self._set_schema_mode(model, _SchemaMode.NONE, "tool-rejected")
             self._strip_schema(kwargs)
             return True
         return False
@@ -1273,11 +1710,11 @@ class LiteLLMProvider:
           in the fan-out after the first reads the whole preamble-plus-diff
           prefix from cache. The final (lens) block stays uncached. A
           breakpoint is only emitted once the prefix it closes clears the
-          1,024-token minimum cacheable block (smaller is silently not cached,
-          so the marker would be pure request-shape churn). litellm exposes no
-          per-model threshold (some Opus/Haiku-class models need 4,096), so
-          1,024 is used for all — a too-small block degrades to "not cached",
-          never to an error.
+          model's minimum cacheable block (smaller is silently not cached, so
+          the marker would be pure request-shape churn). The minimum is the
+          model's own ``prompt_cache_min_tokens`` from litellm's model map
+          (4,096 for Haiku 4.5, 1,024 for Sonnet 4.5), else the flat
+          :data:`_MIN_CACHEABLE_TOKENS`; see :func:`_prompt_cache_min_tokens`.
         - Everywhere else (no breakpoint route or capability lookup failure):
           consecutive user messages are merged into one plain string and no
           marker is attached.
@@ -1286,6 +1723,9 @@ class LiteLLMProvider:
             self._cache_capable[model] = _supports_cache_control(model)
         if not self._cache_capable[model]:
             return _merge_user_messages(messages)
+        if model not in self._cache_min_tokens:
+            self._cache_min_tokens[model] = _prompt_cache_min_tokens(model)
+        minimum = self._cache_min_tokens[model]
 
         from lgtmaybe.engine.compress import count_tokens
 
@@ -1295,7 +1735,7 @@ class LiteLLMProvider:
         if sys_index is not None and isinstance(out[sys_index].get("content"), str):
             sys_text = out[sys_index]["content"]
             cumulative = count_tokens(sys_text)
-            if cumulative >= _MIN_CACHEABLE_TOKENS:
+            if cumulative >= minimum:
                 sys_marked: Any = [_cache_block(sys_text)]
                 out[sys_index] = {**out[sys_index], "content": sys_marked}
 
@@ -1305,7 +1745,7 @@ class LiteLLMProvider:
             prefix_texts = [str(m.get("content", "")) for m in run[:-1]]
             cumulative += sum(count_tokens(t) for t in prefix_texts)
             blocks: list[dict[str, Any]] = [{"type": "text", "text": t} for t in prefix_texts]
-            if cumulative >= _MIN_CACHEABLE_TOKENS:
+            if cumulative >= minimum:
                 blocks[-1] = _cache_block(prefix_texts[-1])
             blocks.append({"type": "text", "text": str(run[-1].get("content", ""))})
             merged: Any = blocks
@@ -1315,6 +1755,13 @@ class LiteLLMProvider:
     def _map_response(
         self, response: Any, model: str, ceiling: int | None = None
     ) -> ProviderResult:
+        # A 200 with no choices is malformed, not empty; permanent, so it fails
+        # here rather than as a bare IndexError on the line below.
+        if not getattr(response, "choices", None):
+            raise ProviderReturnedNoChoices(
+                f"model {model} returned no choices: the endpoint answered HTTP 200 with "
+                "an empty choices list, so there is no answer to read"
+            )
         # Some providers return null content (e.g. a model that answered only via
         # a reasoning channel under JSON mode); treat that as empty, not a crash.
         message = response.choices[0].message
@@ -1338,38 +1785,33 @@ class LiteLLMProvider:
         # body travels with it: unusable as an answer, but the findings finished
         # before the cut are real, and the engine salvages them from it.
         #
-        # The ceiling is named as `max_tokens`, NOT as "the model's limit": in the
-        # run that prompted this it was lgtmaybe's own configured 16,384 against a
-        # model good for 65,536, so blaming the model sends the reader to a knob
-        # they cannot move. The reasoning count is named when the route reports it,
-        # because it is the whole explanation for a fifteen-line diff truncating —
-        # a reasoning model spends this same budget on thought before it writes a
-        # single finding.
+        # The ceiling is named as `max_tokens`, NOT as "the model's limit": the
+        # configured ceiling can sit below what the model is good for, and
+        # blaming the model sends the reader to a knob they cannot move. The
+        # reasoning count is named when the route reports it, because it is the
+        # whole explanation for a fifteen-line diff truncating — a reasoning
+        # model spends this same budget on thought before it writes a single
+        # finding.
         #
-        # The advice deliberately does NOT say "raise `max_tokens`". Measured (see
-        # .lgtmaybe.yml): the dominant truncation is a CONTENT runaway — ~961
-        # tokens of thought against ~32,700 of output, zero findings salvaged, on
-        # roughly one lens call in five — which no ceiling prevents. Raising it
-        # only buys a larger wasted call: at 32k a single runaway was 80-93% of a
-        # review's wall clock, at 8k it is ~95s. The engine already splits the
-        # batch, so the reader's real lever is the model, not this number.
+        # The advice deliberately does NOT say "raise `max_tokens`": the dominant
+        # truncation is a CONTENT runaway, which no ceiling prevents, and raising
+        # it only buys a larger wasted call. The engine already splits the batch,
+        # so the reader's real lever is the model, not this number.
         #
         # Second test, for the routes that never say it. litellm maps an
         # unrecognised finish reason to `stop`, and ollama's route reports
         # nothing useful at all, so a call cut off at the cap arrives looking
-        # like a clean finish — measured on a local benchmark as two lens calls
-        # reporting exactly the configured 512 output tokens with an empty error
-        # column, which had the tooling downstream counting zero truncations.
-        # Spending the ceiling to the token is not a stopping point a model
-        # chooses; it is what being cut off looks like from the outside. Only
-        # ever applied against a ceiling WE set — with none configured there is
-        # nothing to compare against and a long answer is just a long answer.
+        # like a clean finish. Spending the ceiling to the token is not a
+        # stopping point a model chooses; it is what being cut off looks like
+        # from the outside. Only ever applied against a ceiling WE set — with
+        # none configured there is nothing to compare against and a long answer
+        # is just a long answer.
         if _finish_reason(response) == "length" or _spent_the_ceiling(output_tokens, ceiling):
             reasoning = _reasoning_tokens(usage)
             detail = f" ({reasoning} reasoning)" if reasoning else ""
             raise ProviderTruncated(
                 f"response hit the {output_tokens}-token `max_tokens` ceiling{detail} before "
-                "finishing — the batch is re-reviewed in smaller pieces automatically, so a "
+                "finishing. The batch is re-reviewed in smaller pieces automatically, so a "
                 "lens that keeps doing it is usually generation instability in the model, "
                 "which a higher ceiling makes more expensive rather than prevents",
                 text=text,
@@ -1426,7 +1868,7 @@ class LiteLLMProvider:
 # The reasoning ladder, lowest first. litellm's normalised set minus `default`,
 # which is a "let the route decide" sentinel rather than a rung — there is no
 # telling what it is one level below.
-_EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh")
+_EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 # Where a step-down lands when NOTHING was configured to step down from — the
 # case that produces this failure most often, since a model reasoning at its own
@@ -1435,8 +1877,14 @@ _EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh")
 # `low` rather than `none` or `minimal`: a model whose thinking overran is still
 # a reasoning model, and switching thought off entirely trades a truncated
 # review for a worse one. `low` is also the rung every reasoning route
-# understands, where the two below it are unevenly supported.
+# understands, where the two below it are unevenly supported. Only when litellm's
+# map is silent on the model, though: where it names the default or the accepted
+# set, `_step_down` keeps the floor only if it is below one and inside the other.
 _EFFORT_FLOOR = "low"
+
+# Thinking switched off: the rung below every graded level, and the only one a
+# model that treats effort as a switch responds to (see `disable_reasoning`).
+_EFFORT_OFF = "none"
 
 # ``openrouter/`` — derived rather than spelled out, so it cannot drift from the
 # route prefix the factory builds model strings with. The one route that reads a
@@ -1444,13 +1892,53 @@ _EFFORT_FLOOR = "low"
 _OPENROUTER_PREFIX = litellm_model_string(Provider.openrouter, "")
 
 
-def _one_level_lower(effort: str) -> str | None:
-    """The rung below *effort*, or None at (or off) the bottom of the ladder."""
+def _one_level_lower(effort: str, levels: frozenset[str] | None = None) -> str | None:
+    """The nearest rung below *effort* that *levels* admits (any rung when the
+    map declared nothing), or None at (or off) the bottom of the ladder."""
     try:
         index = _EFFORT_LADDER.index(effort)
     except ValueError:
         return None
-    return _EFFORT_LADDER[index - 1] if index else None
+    return next(
+        (rung for rung in reversed(_EFFORT_LADDER[:index]) if levels is None or rung in levels),
+        None,
+    )
+
+
+def _step_down(
+    current: str | None, levels: frozenset[str] | None, default: str | None
+) -> str | None:
+    """Where :meth:`LiteLLMProvider.lower_reasoning_effort` lands.
+
+    A configured effort steps to the nearest rung below it the model accepts.
+    With nothing configured, a known default sets the bar: the floor if it sits
+    below that default and the model takes it, else the nearest accepted rung
+    under the default — anything at or above it is the request that just
+    failed, or a step UP. With the default unknown, the floor, or failing that
+    the nearest accepted rung under it: rounding up would most likely land on
+    the default itself, and answering None would forfeit the off switch too,
+    which the engine only reaches through a step-down.
+    """
+    if current is not None:
+        return _one_level_lower(current, levels)
+    floor_taken = levels is None or _EFFORT_FLOOR in levels
+    if default in _EFFORT_LADDER:
+        if floor_taken and _EFFORT_LADDER.index(_EFFORT_FLOOR) < _EFFORT_LADDER.index(default):
+            return _EFFORT_FLOOR
+        return _one_level_lower(default, levels)
+    return _EFFORT_FLOOR if floor_taken else _one_level_lower(_EFFORT_FLOOR, levels)
+
+
+def _switch_off(
+    current: str | None, levels: frozenset[str] | None, default: str | None
+) -> str | None:
+    """Where :meth:`LiteLLMProvider.disable_reasoning` lands: off, unless it is
+    already the setting or the model's declared set has no off at all."""
+    if current == _EFFORT_OFF or (current is None and default == _EFFORT_OFF):
+        return None
+    if levels is not None and _EFFORT_OFF not in levels:
+        return None
+    return _EFFORT_OFF
 
 
 def _configured_ceiling(kwargs: dict[str, Any]) -> int | None:
@@ -1593,8 +2081,10 @@ def _supported_params(model: str) -> frozenset[str] | None:
     """The OpenAI-vocabulary params litellm forwards on *model*'s route, or None.
 
     The same list litellm's own ``drop_params`` consults, so what this answers
-    is exactly what would be silently removed. None on any lookup failure — an
-    unknown route is a route to try, not a route to strip.
+    is exactly what would be silently removed, less the params the route's
+    transform strips later despite listing them (``wire_stripped_params``).
+    None on any lookup failure — an unknown route is a route to try, not a
+    route to strip.
     """
     try:
         supported = litellm.get_supported_openai_params(model=model)
@@ -1602,7 +2092,96 @@ def _supported_params(model: str) -> frozenset[str] | None:
         return None
     if supported is None:
         return None
-    return frozenset(str(name) for name in supported)
+    return frozenset(str(name) for name in supported) - wire_stripped_params(model)
+
+
+# A json_schema response_format with one property, enough for a route's param
+# mapping to show which schema field it would put on the request.
+_PROBE_RESPONSE_FORMAT: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "probe",
+        "schema": {"type": "object", "properties": {"probe": {"type": "string"}}},
+    },
+}
+
+
+def _route_prompts_schema(model: str) -> bool:
+    """Whether litellm sends *model*'s json_schema as a prompt, not a schema.
+
+    Keyed on litellm's own data, never on a route name. The flag is
+    ``supports_response_schema`` from litellm's model map: a flagged model is
+    always sent its schema natively. For an unflagged model, the schema is
+    downgraded only where the route's transform consults that flag, and
+    litellm declares both such places:
+
+    * a chat config with ``prompts_unsupported_json_schema`` set (zai and
+      bigmodel since litellm 1.109) rewrites the json_schema to
+      ``{"type": "json_object"}`` and appends the schema as a user message;
+    * a param mapping that yields Gemini's OpenAPI-form ``response_schema``
+      (vertex, for pre-2.0 and omni models) has that schema replaced by the
+      same appended prompt.
+
+    Every other route forwards json_schema whatever the flag says (openai,
+    openai-compatible, openrouter, ollama's ``format``, Gemini 2+'s
+    ``response_json_schema``), so the flag alone must not decide. Pure and
+    offline: no request is made. Any failure answers False, which leaves the
+    request exactly as litellm would send it.
+    """
+    try:
+        if litellm.supports_response_schema(model=model):
+            return False
+        bare, route, _, _ = litellm.get_llm_provider(model=model)
+        config = ProviderConfigManager.get_provider_chat_config(
+            model=bare, provider=LlmProviders(route)
+        )
+        if getattr(config, "prompts_unsupported_json_schema", False) is True:
+            return True
+        mapped = litellm.get_optional_params(
+            model=bare, custom_llm_provider=route, response_format=_PROBE_RESPONSE_FORMAT
+        )
+    except Exception:
+        return False
+    return "response_schema" in mapped
+
+
+def _litellm_drops_temperature(model: str, temperature: Any, effort: Any) -> bool:
+    """Whether litellm will strip *temperature* from a request to *model*.
+
+    Asked of the function litellm's own ``completion()`` uses to build the
+    request params (``get_optional_params``) — once with the temperature, once
+    without — rather than predicted from a capability list. The drop has
+    several shapes a list cannot express: Converse omits the param for models
+    flagged ``supports_sampling_params: false``, but the OpenAI gpt-5 route
+    LISTS it and still discards any non-1 value unless the reasoning effort
+    resolves to ``none`` (explicitly, or as the model's declared default), and
+    the Anthropic route does the same per model. Mapping the real request
+    params follows whatever rule the installed litellm applies. The response
+    cannot answer this instead: its ``_hidden_params["optional_params"]`` holds
+    the caller's pre-mapping values, temperature included, even when the wire
+    request carried none.
+
+    Dropped means BOTH: no ``temperature`` key in the mapped params, and the
+    mapped params identical to a request that never set one — so a route that
+    renames the field (it changed the output) or injects its own value (the key
+    is present) is never flagged. The effort goes in because the gpt-5 rule
+    turns on it; it is the only other request input the drop rules above read.
+    Pure and offline: no request is made. Any failure — an unknown route, a
+    lookup that raises — reports "not dropped": this is disclosure, never a
+    reason a review fails.
+    """
+    if "temperature" in wire_stripped_params(model):
+        return True
+    try:
+        bare, route, _, _ = litellm.get_llm_provider(model=model)
+        extra = {} if effort is None else {"reasoning_effort": effort}
+        sent = litellm.get_optional_params(
+            model=bare, custom_llm_provider=route, temperature=temperature, **extra
+        )
+        unset = litellm.get_optional_params(model=bare, custom_llm_provider=route, **extra)
+    except Exception:
+        return False
+    return "temperature" not in sent and sent == unset
 
 
 def _mapped_input_window(model: str) -> int | None:
@@ -1641,6 +2220,42 @@ def _supports_cache_control(model: str) -> bool:
         return bool(supports_prompt_caching(model=model))
     except Exception:
         return False
+
+
+def _prompt_cache_min_tokens(model: str) -> int:
+    """The smallest prefix *model* caches, per litellm's model map.
+
+    litellm records the provider's own figure as ``prompt_cache_min_tokens``
+    (4,096 for Claude Haiku 4.5 and Opus 4.5, 1,024 for Sonnet 4.5, 2,048 for
+    Gemini 2.5 Pro). Any other answer (an unmapped model, a lookup error, no
+    field, or a value that is not a positive whole number) is "no opinion" and
+    falls back to :data:`_MIN_CACHEABLE_TOKENS`, so a model without the field
+    is shaped exactly as before. Never raises: caching is an optimisation.
+
+    The map is read directly rather than through litellm's
+    ``get_prompt_cache_min_tokens``, which lets the process-wide
+    ``MINIMUM_PROMPT_CACHE_TOKEN_COUNT`` override win over the per-model figure.
+
+    The prefix is measured with the engine's one ``cl100k_base`` encoder, not
+    the provider's tokenizer, and counts only the message text, not a forced
+    tool schema or message framing. Claude's tokenizer yields more tokens than
+    cl100k for the same text, and the schema sits ahead of the system prompt in
+    the cached order, so the measure is usually low: near the threshold the
+    likelier error is a skipped marker that could have engaged, not a marker
+    the provider ignores (which is harmless anyway). When the encoder cannot
+    load, the engine's character estimate over-counts instead, which errs
+    toward the harmless side.
+    """
+    try:
+        info = litellm.get_model_info(model)
+    except Exception:
+        return _MIN_CACHEABLE_TOKENS
+    value = info.get("prompt_cache_min_tokens") if isinstance(info, Mapping) else None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return _MIN_CACHEABLE_TOKENS
+    return value
 
 
 def _reasoning_tokens(usage: Any) -> int | None:

@@ -1,40 +1,42 @@
 ---
-description: Scope review instructions and reference files to part of a monorepo with directory_rules — strict on payments/**, lenient on tests/**, with an architecture doc read before src/**.
+description: "Scope review instructions and reference files to part of a monorepo with directory_rules - strict on payments/**, lenient on tests/**, and an architecture doc read before src/**."
 ---
 
-# Scope review instructions to a directory
+# Scope Review Instructions to a Directory
 
 A monorepo is not uniform. `payments/**` deserves a strictness that would be
-pure noise on `tests/**`, and reviewing `src/**` well may need a design document
-the diff never shows. `directory_rules` scopes both **extra instructions** and
-**reference files** to path globs, so one repo config can say different things
-about different directories.
+pure noise on `tests/**`. And reviewing `src/**` well may need a design document
+the diff never shows.
+
+`directory_rules` scopes both **extra instructions** and **reference files** to
+path globs (wildcard patterns such as `src/**`). So one repo config can say
+different things about different directories.
 
 ## Contents
 
-- [The shape of a rule](#the-shape-of-a-rule)
-- [Scope instructions to a directory](#scope-instructions-to-a-directory)
-- [Give the reviewer background reading](#give-the-reviewer-background-reading)
-- [How rules reach the model](#how-rules-reach-the-model)
+- [The Shape of a Rule](#the-shape-of-a-rule)
+- [Scope Instructions to a Directory](#scope-instructions-to-a-directory)
+- [Give the Reviewer Background Reading](#give-the-reviewer-background-reading)
+- [How Rules Reach the Model](#how-rules-reach-the-model)
 - [Limits](#limits)
-- [Security: rules are trusted configuration](#security-rules-are-trusted-configuration)
-- [See also](#see-also)
+- [Security: Rules Are Trusted Configuration](#security-rules-are-trusted-configuration)
+- [See Also](#see-also)
 
-## The shape of a rule
+## The Shape of a Rule
 
 | Field | Required | What it is |
 |---|---|---|
 | `paths` | no | fnmatch globs against the repo-relative path. A `**/` prefix also matches at the repo root. **Omit it** (or leave it empty) and the rule applies everywhere. |
-| `instructions` | no | Free text handed to every lens reviewing a file the rule matches. |
-| `context_files` | no | Repo-relative files whose text is read from the checked-out workspace and included alongside the instructions. |
+| `instructions` | no | Free text handed to every [lens](../reference/glossary.md#lens) call whose [batch](../reference/glossary.md#batch) contains a file the rule matches. |
+| `context_files` | no | Repo-relative files whose text is read from the checked-out workspace and included alongside the instructions. A local review does not read files that git ignores. |
 
 A rule needs at least one of `instructions` and `context_files` to do anything.
 
-## Scope instructions to a directory
+## Scope Instructions to a Directory
 
 ```yaml
 provider: bedrock
-model: bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0
+model: us.anthropic.claude-sonnet-4-6
 
 directory_rules:
   - paths: ["payments/**", "billing/**"]
@@ -46,7 +48,7 @@ directory_rules:
   - paths: ["tests/**"]
     instructions: |
       Test code. Do not flag duplication, long functions, or missing
-      docstrings here — explicit and repetitive is the house style for tests.
+      docstrings here. Explicit and repetitive is the house style for tests.
       Do still flag assertions that can never fail.
 
   - paths: ["infra/**/*.tf"]
@@ -55,15 +57,16 @@ directory_rules:
       storage bucket or database that becomes publicly reachable.
 ```
 
-Rules are independent, not exclusive: a review batch touching both
+Rules are independent, not exclusive. lgtmaybe reviews files in batches. A rule
+applies to a whole batch when any file in it matches. A batch touching both
 `payments/charge.py` and `tests/test_charge.py` gets both rules, in the order
 you wrote them.
 
-## Give the reviewer background reading
+## Give the Reviewer Background Reading
 
 `context_files` puts a document in front of the model that the diff would never
-show it — the architecture the code is supposed to follow, a data-model
-invariant, a deprecation plan:
+show it. Examples are the architecture the code should follow, a data-model
+invariant, or a deprecation plan:
 
 ```yaml
 directory_rules:
@@ -76,21 +79,25 @@ directory_rules:
       - docs/data-model.md
 ```
 
-The files are read from the workspace lgtmaybe is running in — the same place
-your `.lgtmaybe.yml` comes from. They are redacted for secrets before they leave
-the process, exactly like the diff.
+Paths are repo-relative. The files are read from the workspace lgtmaybe runs
+in, the same place your `.lgtmaybe.yml` comes from. They are
+[redacted](../reference/glossary.md#redaction) for secrets before they leave the
+process, exactly like the diff. A path that resolves outside the workspace is
+skipped.
 
-## How rules reach the model
+## How Rules Reach the Model
 
-The matched rules are rendered into a single block that leads each review call,
-labelled as trusted configuration so the model never confuses it with the
-(untrusted) diff below it. The block joins the same cacheable prefix as the diff
-itself, so on providers with prompt caching you pay for it roughly once per
-batch rather than once per lens.
+The rules matched for a batch are rendered into one block. The block sits ahead
+of the diff in each review call. It is labelled as trusted configuration, so the
+model never confuses it with the untrusted diff after it.
 
-Instructions go in verbatim. Context-file text is defanged first, so a document
-that happens to quote one of lgtmaybe's own prompt delimiters cannot break out
-of its block.
+The block is part of the same cacheable prefix as the diff. So on providers with
+[prompt caching](../reference/glossary.md#prompt-cache), you pay for it roughly
+once per batch rather than once per lens.
+
+Instructions and context text both go in as written, with one exception: any
+of lgtmaybe's own prompt delimiters are neutralised. So a document that happens
+to quote one can't break out of its block.
 
 ## Limits
 
@@ -98,35 +105,40 @@ of its block.
   `categories`, or any other setting for a directory. If you want a lens that
   runs everywhere with its own worked example, that is
   [a custom lens](add-a-custom-lens.md).
-- **The context budget is a slice, not the whole thing.** Context files share
-  `max_input_tokens / 8` and are capped at five files per review; the diff
-  always dominates the call. A file that does not fit is skipped.
+- **The context budget is small.** Context files share `max_input_tokens / 8`
+  (12,500 tokens at the default). They are capped at five files per review. So
+  the diff always dominates the call. A file that doesn't fit is skipped whole.
 - **A missing path is skipped silently.** A context file is an aid, and a stale
-  path in your config must never fail a review. Check `--profile` or the run log
-  if a document does not seem to be reaching the model.
+  path must never fail a review. lgtmaybe doesn't log which files it skipped. If
+  a document doesn't seem to reach the model, check that the path is
+  repo-relative and that the file fits the budget.
 - **YAML only.** Like `finding_rules` and `extra_lenses`, `directory_rules` is a
-  list of objects, so it has no CLI flag and no Action input. Put it in
+  list of objects. So it has no CLI flag and no Action input. Put it in
   `.lgtmaybe.yml`.
 
-## Security: rules are trusted configuration
+## Security: Rules Are Trusted Configuration
 
 Both the instructions and the context text enter the prompt as **trusted**
 content, so they must never come from a pull request's author.
 
-They do not. On the recommended `pull_request_target` trigger, the workflow
-checks out the **base** branch — the code already merged — and never the PR
-head. `directory_rules` and the files it names are read from that checkout, the
-same source `.lgtmaybe.yml` and `lens_paths` already come from. lgtmaybe never
-fetches context files through the host's API, which would resolve them at the
-(untrusted) PR head. The same holds on GitLab and Gitea: context comes from the
-checked-out workspace, never from the change's head.
+On the recommended `pull_request_target` trigger, the workflow checks out the
+**base** branch (the code already merged), never the PR head. `directory_rules`
+and the files it names are read from that checkout. That is the same source as
+`.lgtmaybe.yml` and `lens_paths`. lgtmaybe never fetches context files through
+the host's API, which would resolve them at the untrusted PR head.
 
-The practical rule: a fork PR can change `ARCHITECTURE.md` in its own branch and
-lgtmaybe will still read the base branch's copy. Review changes to your config
-and context files the way you review any other change to CI.
+On every host, context comes only from the job's workspace. So it is as trusted
+as whatever your job checks out. The [GitLab example job](review-on-gitlab.md)
+doesn't clone the repository at all. So it has no `.lgtmaybe.yml` or context
+files to read.
 
-## See also
+In practice, a fork PR can change `ARCHITECTURE.md` in its own branch, and
+lgtmaybe still reads the base branch's copy. Review changes to your config and
+context files the way you review any other change to CI.
 
-- [Configure `.lgtmaybe.yml`](configure-lgtmaybe-yml.md) — every field
-- [Add a custom review lens](add-a-custom-lens.md) — a whole extra lens, repo-wide
-- [Configuration reference](../reference/config.md) — generated schema
+## See Also
+
+- [Configure `.lgtmaybe.yml`](configure-lgtmaybe-yml.md) - every field
+- [Add a custom review lens](add-a-custom-lens.md) - a whole extra lens, repo-wide
+- [Calibrate reviews to your project](calibrate-reviews-to-your-project.md) - stage, domain and notes for the whole repo
+- [Configuration reference](../reference/config.md) - generated schema

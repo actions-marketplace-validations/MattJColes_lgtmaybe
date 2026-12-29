@@ -1,5 +1,6 @@
 """Structural guards for the supplied lgtmaybe workflows."""
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -28,7 +29,9 @@ _SELF_TRIGGERED_EVENTS = {
 def test_repository_workflows_pin_external_actions_to_commits() -> None:
     for workflow in (_REPO_ROOT / ".github" / "workflows").glob("*.yml"):
         for ref in re.findall(
-            r"^\s*uses:\s+[^./\s]+/[^@\s]+@(\S+)", workflow.read_text(), re.MULTILINE
+            r"^\s*(?:-\s+)?uses:\s+[^./\s]+/[^@\s]+@(\S+)",
+            workflow.read_text(encoding="utf-8"),
+            re.MULTILINE,
         ):
             assert re.fullmatch(r"[0-9a-f]{40}", ref), f"{workflow.name} uses mutable ref {ref}"
 
@@ -133,6 +136,50 @@ def test_dogfood_workflow_reviews_with_the_image_it_builds() -> None:
     assert action_step["with"]["image"] == tag_match.group(1), (
         "the dogfood review must run the locally built image, not the published tag"
     )
+
+
+def test_dogfood_reviews_with_a_benchmarked_deepseek_model_on_openrouter() -> None:
+    """The dogfood review runs DeepSeek through OpenRouter, on a measured model.
+
+    The fallback is GLM 5.3 Flash: a different model family, so a lens that
+    DeepSeek keeps failing on gets a second opinion rather than a bigger copy of
+    the same model.
+
+    The primary model must be one the model guide scores, by its exact
+    OpenRouter id, so the reviews on this repo come from a model whose recall and
+    precision we have numbers for. A pinned snapshot id also keeps the model from
+    moving under the dogfood when OpenRouter repoints a floating alias.
+    """
+    workflow = yaml.safe_load(_DOGFOOD_WORKFLOW.read_text(encoding="utf-8"))
+    [action_step] = [
+        step for step in workflow["jobs"]["review"]["steps"] if step.get("uses") == "./"
+    ]
+    inputs = action_step["with"]
+
+    assert inputs["provider"] == "openrouter"
+    assert inputs["api_key"] == "${{ secrets.OPENROUTER_API_KEY }}"
+    assert inputs["model"].startswith("deepseek/")
+    assert inputs["fallback_model"] == "z-ai/glm-5.3-flash"
+
+    guide = (_REPO_ROOT / "docs" / "how-to" / "choose-a-review-model.md").read_text(
+        encoding="utf-8"
+    )
+    for slot in ("model", "fallback_model"):
+        assert f"| `{inputs[slot]}` |" in guide, (
+            f"{inputs[slot]} has no score in docs/how-to/choose-a-review-model.md"
+        )
+
+
+def test_dogfood_turns_deepseek_reasoning_off() -> None:
+    """DeepSeek's thinking outgrows the cap, so the dogfood starts with it off.
+
+    On its first dogfood review (#930) four of five lenses spent the whole
+    16,384-token `max_tokens` ceiling on reasoning at `medium`, then again at
+    `low`, and only answered on the ladder's reasoning-off rung. Starting there
+    skips two wasted calls per lens.
+    """
+    config = yaml.safe_load((_REPO_ROOT / ".lgtmaybe.yml").read_text(encoding="utf-8"))
+    assert config.get("reasoning_effort") == "none"
 
 
 def test_starter_workflows_use_the_published_image() -> None:
@@ -258,6 +305,47 @@ def test_comment_arm_starts_no_job_without_a_slash_command() -> None:
         )
 
 
+_TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def test_every_arm_admits_only_repository_collaborators() -> None:
+    """A review starts only for someone with write access to the repository.
+
+    The pull_request_target arm checks the PR author, the issue_comment arm the
+    commenter, and both against exactly OWNER, MEMBER and COLLABORATOR.
+    CONTRIBUTOR looks like it belongs but does not: GitHub gives it to anyone
+    who has ever had a commit merged, write access or not, so admitting it lets
+    a drive-by PR or `/review` spend the provider key.
+
+    Neither arm may negate anything: `!contains(...)` still matches the gate's
+    shape, but admits everyone EXCEPT collaborators. `!=` is a comparison, not a
+    negation, and stays allowed (the retarget clause uses it).
+    """
+    for path in _workflows():
+        condition = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["review"]["if"]
+        arms = _top_level_arms(" ".join(condition.split()))
+        gated_on = {
+            "github.event_name == 'pull_request_target'": "pull_request.author_association",
+            "github.event.issue.pull_request": "comment.author_association",
+        }
+        assert len(arms) == len(gated_on), f"{path.name}: unexpected arms {arms!r}"
+        for marker, field in gated_on.items():
+            [arm] = [arm for arm in arms if marker in arm]
+            assert not re.search(r"!(?!=)", arm), (
+                f"{path.name}: the {marker} arm negates a clause, which can invert "
+                f"the collaborator gate: {arm!r}"
+            )
+            match = re.search(
+                rf"contains\(fromJson\('(\[[^\]]*\])'\),\s*github\.event\.{re.escape(field)}\)",
+                arm,
+            )
+            assert match, f"{path.name}: the {marker} arm does not gate on {field}"
+            assert set(json.loads(match.group(1))) == _TRUSTED_ASSOCIATIONS, (
+                f"{path.name}: the {marker} arm trusts {match.group(1)}, "
+                f"not exactly {sorted(_TRUSTED_ASSOCIATIONS)}"
+            )
+
+
 def test_workflows_do_not_subscribe_to_review_comment_events() -> None:
     for path in _workflows():
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -308,7 +396,10 @@ _STARVED_CAP = _OBSERVED_HEALTHY_OUTPUT * _HEADROOM
 _RUNAWAY_OUTPUT = 65_536
 # Effort settings the floor above has actually been measured against. A config
 # outside this set has never been measured, and the floor is not evidence for it.
-_MEASURED_EFFORTS = {"low", "medium"}
+# `none` was measured on deepseek/deepseek-v4.1-flash-1017's first dogfood review
+# (#930): with thinking off the largest healthy lens output was 1,859 tokens,
+# inside the 3,986 the floor is built on, so the floor holds there too.
+_MEASURED_EFFORTS = {"low", "medium", "none"}
 
 
 def test_dogfood_config_caps_what_one_call_may_generate() -> None:
@@ -345,3 +436,79 @@ def test_dogfood_config_caps_what_one_call_may_generate() -> None:
         f"max_tokens={cap} does not bound the runaway it exists to bound "
         f"({_RUNAWAY_OUTPUT} tokens, 21 minutes, one lens)"
     )
+
+
+def test_the_dogfood_config_is_valid_and_fits_this_repo() -> None:
+    """lgtmaybe reviewing itself loads its own config, so check it here, not in a review.
+
+    Loading it here catches a schema error (ReviewConfig forbids unknown keys)
+    in CI, before a dogfood review trips on it. Beyond loading, it must keep
+    the review off files that are noise to review here, and point every
+    directory rule at context files that exist.
+    """
+    from lgtmaybe.config.loader import load_config
+    from lgtmaybe.engine.engine import passes_path_filters
+
+    config = load_config(
+        config_path=_REPO_ROOT / ".lgtmaybe.yml", provider="openrouter", model="any"
+    )
+
+    def reviewed(path: str) -> bool:
+        return passes_path_filters(
+            path, include=config.batching.include_paths, exclude=config.batching.exclude_paths
+        )
+
+    # Planted bugs, generated snapshots, and the release-please changelog.
+    for path in (
+        "evals/fixtures/badcode/diff.txt",
+        "evals/fixtures/cross-file-fp/repo/src/links/models.py",
+        "tests/snapshots/ReviewConfig.json",
+        "CHANGELOG.md",
+    ):
+        assert not reviewed(path), path
+    # What a fixture expects decides what the eval scores, so it stays reviewed.
+    for path in (
+        "evals/fixtures/badcode/expected.json",
+        "src/lgtmaybe/engine/redact.py",
+        "tests/engine/test_redact.py",
+    ):
+        assert reviewed(path), path
+
+    assert config.project.stage == "production"
+    for path in ("src/lgtmaybe/engine/injection.py", "src/lgtmaybe/engine/redact.py"):
+        assert path in config.risk.core_paths, path
+    assert config.directory_rules, ".lgtmaybe.yml lost its directory rules"
+    for rule in config.directory_rules:
+        for context_file in rule.context_files:
+            assert (_REPO_ROOT / context_file).is_file(), context_file
+
+
+def test_workflows_review_a_retarget_and_start_no_job_for_other_edits() -> None:
+    """A stacked PR moves onto its parent's base when the parent merges: an
+    `edited` event with `changes.base`, same head, new diff. The workflows listen
+    for `edited` to catch it, so every other edit (a title, a description) must
+    start no job, and must not join a running review's concurrency group, where
+    cancel-in-progress would kill that review."""
+    for path in _workflows():
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        on = workflow.get("on", workflow.get(True))
+        assert on["pull_request_target"] == {
+            "types": ["opened", "synchronize", "reopened", "edited"]
+        }, path.name
+
+        flat = " ".join(workflow["jobs"]["review"]["if"].split())
+        pr_event = "github.event_name == 'pull_request_target'"
+        (pr_arm,) = [arm for arm in _top_level_arms(flat) if pr_event in arm]
+        assert "(github.event.action != 'edited' || github.event.changes.base)" in pr_arm, path.name
+
+        if "concurrency" in workflow:  # joins before the job guard runs
+            assert "github.event.changes.base" in workflow["concurrency"]["group"], path.name
+
+
+def test_read_only_workflows_limit_token_permissions() -> None:
+    for name in ("audit", "ci", "e2e-local", "rlm-bench"):
+        workflow = _DOGFOOD_WORKFLOW.with_name(f"{name}.yml")
+        config = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        for job_id, job in config["jobs"].items():
+            expected = {} if (name, job_id) == ("ci", "check") else {"contents": "read"}
+            assert job.get("permissions", config.get("permissions")) == expected, (name, job_id)

@@ -25,11 +25,14 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from lgtmaybe.core.logging import get_logger
+
+from .static_analysis import scrubbed_env
 
 _log = get_logger(__name__)
 
@@ -49,6 +52,9 @@ AstGrepRunner = Callable[[str, str, Path], str]
 # above what a large monorepo needs rather than near the measured cost.
 _SCAN_TIMEOUT = 60
 _MAX_CANDIDATES = 3
+
+# How many names from a class header to look up: `ABC` or `Generic` may precede the base.
+_MAX_BASES = 5
 # Only resolve identifier-shaped names. This both filters out path-shaped `needs`
 # (handled by the path fetcher) and keeps the symbol safe to drop into the rule's
 # ``regex: ^<name>$`` — an identifier carries no regex or YAML metacharacters.
@@ -68,11 +74,75 @@ class _LangSpec(NamedTuple):
     exts: tuple[str, ...]
     block: tuple[str, ...]
     other: tuple[str, ...] = ()
+    #: The node kinds a USE of a name parses to (a call, an attribute access),
+    #: which the related-test reference search matches. Every language has a
+    #: plain ``identifier``; the ones that parse ``obj.name`` to a distinct kind
+    #: list it too.
+    refs: tuple[str, ...] = ("identifier",)
+    #: The node kinds that sit BEFORE a definition and belong to it (a Python
+    #: or TypeScript decorator, a Rust attribute), so a symbol slice can carry
+    #: them. Empty where they already sit inside the definition's own range
+    #: (Java annotations) or the language has none.
+    decorators: tuple[str, ...] = ()
+    #: Comment kinds that may sit between a decorator and its definition.
+    comments: tuple[str, ...] = ("comment",)
+    #: The node kinds that hold a set's members (an enum body, a constant group,
+    #: a literal mapping), for feature-completeness member detection. Empty where
+    #: the language has no member rule.
+    containers: tuple[str, ...] = ()
+    #: The body of the ast-grep rule matching ONE member of a container, with
+    #: its name captured as ``$NAME``. Each branch pins the member's direct
+    #: parent, so a nested value is never mistaken for a member.
+    members: str = ""
 
     @property
     def kinds(self) -> tuple[str, ...]:
         return self.block + self.other
 
+    @property
+    def functions(self) -> tuple[str, ...]:
+        """The block kinds whose body is code to run, not members to list.
+
+        A file outline cuts these bodies and keeps a container's (a class, an
+        ``impl``, a module), whose own lines are the fields and signatures an
+        outline exists to show.
+        """
+        return tuple(kind for kind in self.block if kind not in _CONTAINER_KINDS)
+
+
+# Block kinds that hold members rather than statements: never cut by a file
+# outline (see ``_LangSpec.functions``).
+_CONTAINER_KINDS = frozenset(
+    {"class_definition", "class_declaration", "impl_item", "trait_item", "class", "module"}
+)
+
+# Feature-completeness member rules (see ``_LangSpec.members``), verified against
+# ast-grep 0.51 with a test per language. A Python member is a class-level
+# assignment (an ``Enum`` value, a constant, an annotated field) or a dict
+# literal's string key; a TypeScript one an enum member or an object literal's
+# key (JavaScript has no enums, so only the object branch).
+_PY_MEMBERS = """\
+any:
+  - kind: assignment
+    has: {field: left, kind: identifier, pattern: $NAME}
+    inside: {kind: expression_statement, inside: {kind: block, inside: {kind: class_definition}}}
+  - kind: pair
+    has: {field: key, kind: string, pattern: $NAME}
+    inside: {kind: dictionary}
+"""
+_OBJECT_KEY = """\
+  - kind: pair
+    has: {field: key, any: [{kind: property_identifier}, {kind: string}], pattern: $NAME}
+    inside: {kind: object}
+"""
+_JS_MEMBERS = "any:\n" + _OBJECT_KEY
+_TS_MEMBERS = (
+    "any:\n"
+    "  - {kind: property_identifier, pattern: $NAME, inside: {kind: enum_body}}\n"
+    "  - kind: enum_assignment\n"
+    "    has: {field: name, pattern: $NAME}\n"
+    "    inside: {kind: enum_body}\n" + _OBJECT_KEY
+)
 
 # ast-grep language name -> its file extensions and the tree-sitter definition
 # node kinds whose ``name`` field we match. Validated against ast-grep 0.44. C/C++
@@ -82,11 +152,21 @@ class _LangSpec(NamedTuple):
 # extension table — we just supply the matching language name so its file
 # selection lines up.
 _LANGS: dict[str, _LangSpec] = {
-    "python": _LangSpec((".py",), ("function_definition", "class_definition")),
+    "python": _LangSpec(
+        (".py",),
+        ("function_definition", "class_definition"),
+        decorators=("decorator",),
+        containers=("class_definition", "dictionary"),
+        members=_PY_MEMBERS,
+    ),
     "javascript": _LangSpec(
         (".js", ".jsx", ".mjs", ".cjs"),
         ("function_declaration", "method_definition", "class_declaration"),
         ("variable_declarator",),
+        ("identifier", "property_identifier"),
+        ("decorator",),
+        containers=("object",),
+        members=_JS_MEMBERS,
     ),
     "typescript": _LangSpec(
         (".ts", ".mts", ".cts"),
@@ -97,6 +177,10 @@ _LANGS: dict[str, _LangSpec] = {
             "type_alias_declaration",
             "enum_declaration",
         ),
+        ("identifier", "property_identifier"),
+        ("decorator",),
+        containers=("enum_body", "object"),
+        members=_TS_MEMBERS,
     ),
     "tsx": _LangSpec(
         (".tsx",),
@@ -107,16 +191,31 @@ _LANGS: dict[str, _LangSpec] = {
             "type_alias_declaration",
             "enum_declaration",
         ),
+        ("identifier", "property_identifier"),
+        ("decorator",),
+        containers=("enum_body", "object"),
+        members=_TS_MEMBERS,
     ),
     "go": _LangSpec(
         (".go",),
         ("function_declaration", "method_declaration"),
         ("type_spec", "const_spec"),
+        ("identifier", "field_identifier"),
+        containers=("const_declaration",),
+        members=(
+            "kind: const_spec\n"
+            "has: {field: name, pattern: $NAME}\n"
+            "inside: {kind: const_declaration}\n"
+        ),
     ),
     "java": _LangSpec(
         (".java",),
         ("method_declaration", "class_declaration"),
         ("interface_declaration", "enum_declaration", "record_declaration"),
+        containers=("enum_body",),
+        members=(
+            "kind: enum_constant\nhas: {field: name, pattern: $NAME}\ninside: {kind: enum_body}\n"
+        ),
     ),
     "rust": _LangSpec(
         (".rs",),
@@ -130,8 +229,29 @@ _LANGS: dict[str, _LangSpec] = {
             "mod_item",
             "macro_definition",
         ),
+        ("identifier", "field_identifier"),
+        ("attribute_item",),
+        ("line_comment", "block_comment"),
+        containers=("enum_variant_list",),
+        members=(
+            "kind: enum_variant\n"
+            "has: {field: name, pattern: $NAME}\n"
+            "inside: {kind: enum_variant_list}\n"
+        ),
     ),
-    "ruby": _LangSpec((".rb",), ("method", "singleton_method", "class", "module")),
+    "ruby": _LangSpec(
+        (".rb",),
+        ("method", "singleton_method", "class", "module"),
+        containers=("hash",),
+        members=(
+            "kind: pair\n"
+            "has:\n"
+            "  field: key\n"
+            "  any: [{kind: hash_key_symbol}, {kind: simple_symbol}, {kind: string}]\n"
+            "  pattern: $NAME\n"
+            "inside: {kind: hash}\n"
+        ),
+    ),
 }
 
 # Extension -> (language, block kinds), the lookup boundary detection needs.
@@ -145,7 +265,63 @@ def block_kinds_for_path(path: str) -> tuple[str, tuple[str, ...]] | None:
     return _BY_EXT.get(Path(path).suffix.lower())
 
 
-def _symbol_name(raw: str) -> str | None:
+def outline_rule(path: str) -> str | None:
+    """One multi-rule scan of *path*'s language for a definition outline, or None.
+
+    Up to four rules in one ``ast-grep`` run, told apart by ``ruleId``:
+    ``lgtmaybe-outline-blocks`` (every body-opening definition),
+    ``lgtmaybe-outline-names`` (every definition symbol resolution matches,
+    with its own name as ``$NAME``), ``lgtmaybe-outline-bodies`` (each
+    function's ``body`` field as ``$BODY``, which a file outline cuts) and, where
+    the language has them, ``lgtmaybe-outline-decorators``. One subprocess
+    rather than four, since a slice or outline needs all of them. None for an
+    unsupported extension.
+
+    A decorator is matched only when the AST says which definition owns it: its
+    run of following siblings, past further decorators and comments, must end
+    at a definition, captured as ``$OWNER``. A decorator owned by something else
+    (a TypeScript field's ``@Input()``) never matches, so it can never be
+    attached to the definition that happens to start on the next line.
+    """
+    by_ext = _BY_EXT.get(Path(path).suffix.lower())
+    if by_ext is None:
+        return None
+    language = by_ext[0]
+    spec = _LANGS[language]
+    blocks = ", ".join(f"{{kind: {k}}}" for k in spec.block)
+    rules = [
+        f"id: lgtmaybe-outline-blocks\nlanguage: {language}\nrule: {{any: [{blocks}]}}\n",
+        definition_names_rule(language, spec.kinds).replace(
+            "id: lgtmaybe-def-names", "id: lgtmaybe-outline-names", 1
+        ),
+    ]
+    if spec.functions:
+        functions = ", ".join(f"{{kind: {k}}}" for k in spec.functions)
+        rules.append(
+            f"id: lgtmaybe-outline-bodies\nlanguage: {language}\n"
+            f"rule:\n  all: [{{any: [{functions}]}}, {{has: {{field: body, pattern: $BODY}}}}]\n"
+        )
+    if spec.decorators:
+        decorators = ", ".join(f"{{kind: {k}}}" for k in spec.decorators)
+        skip = ", ".join(f"{{kind: {k}}}" for k in (*spec.decorators, *spec.comments))
+        kinds = ", ".join(f"{{kind: {k}}}" for k in spec.kinds)
+        rules.append(
+            f"id: lgtmaybe-outline-decorators\nlanguage: {language}\n"
+            "rule:\n"
+            f"  any: [{decorators}]\n"
+            "  precedes:\n"
+            f"    stopBy: {{not: {{any: [{skip}]}}}}\n"
+            f"    all: [{{any: [{kinds}]}}, {{pattern: $OWNER}}]\n"
+        )
+    return "---\n".join(rules)
+
+
+def is_identifier(name: str) -> bool:
+    """Whether *name* is a bare identifier, safe inside a rule's ``^...$`` regex."""
+    return bool(_IDENT.match(name))
+
+
+def symbol_name(raw: str) -> str | None:
     """The definition name to search for, or None if *raw* isn't a bare symbol.
 
     Rejects path-shaped (`a/b.py`) and filename-shaped (`models.py`) inputs — those
@@ -157,6 +333,30 @@ def _symbol_name(raw: str) -> str | None:
         return None
     name = s.rsplit(".", 1)[-1]
     return name if _IDENT.match(name) else None
+
+
+def _class_name(raw: str) -> str | None:
+    """The class in a ``Class.method`` reference, or None when *raw* names none.
+
+    By the capitalised-name convention, so ``self.run`` and ``module.run`` have none.
+    """
+    owner = raw.strip().rpartition(".")[0].rpartition(".")[2]
+    return owner if _IDENT.fullmatch(owner) and owner.lstrip("_")[:1].isupper() else None
+
+
+def _base_names(root: Path, paths: Sequence[str], owner: str) -> list[str]:
+    """The capitalised names in the headers of the *owner* classes in *paths*."""
+    # A header ends at its brace or, in Python, at the colon after its bases.
+    header = re.compile(rf"\bclass\s+{re.escape(owner)}\b(?!:)([^{{]*?)(?:\{{|\):)")
+    names: list[str] = []
+    for path in paths[:_MAX_CANDIDATES]:
+        try:
+            text = (root / path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in header.finditer(text):
+            names += re.findall(r"\b_*[A-Z]\w*", match[1])
+    return [name for name in dict.fromkeys(names) if name != owner][:_MAX_BASES]
 
 
 def _find_binary() -> str | None:
@@ -186,6 +386,64 @@ def rule_yaml(language: str, kinds: Sequence[str], symbol: str | None = None) ->
     )
 
 
+def definition_names_rule(language: str, kinds: Sequence[str]) -> str:
+    """A rule matching any of *kinds* and capturing its own ``name`` as ``$NAME``.
+
+    The direct ``name`` field only (no ``stopBy``), so a class captures its own
+    name rather than a nested method's. The capture is the one ``pattern``: a
+    bare metavariable, which is how ast-grep binds a node's text for the JSON.
+    """
+    kinds_flow = ", ".join(f"{{kind: {k}}}" for k in kinds)
+    return (
+        "id: lgtmaybe-def-names\n"
+        f"language: {language}\n"
+        "rule:\n"
+        f"  any: [{kinds_flow}]\n"
+        "  has: {field: name, pattern: $NAME}\n"
+    )
+
+
+def member_rule(path: str) -> str | None:
+    """Two rules for *path*'s language: every set member, and every container.
+
+    ``lgtmaybe-members`` matches one member with its name as ``$NAME``;
+    ``lgtmaybe-containers`` matches each container kind, so a member is grouped
+    with the innermost container whose range holds it. None for a language with
+    no member rule (or an unsupported extension).
+    """
+    by_ext = _BY_EXT.get(Path(path).suffix.lower())
+    if by_ext is None:
+        return None
+    language = by_ext[0]
+    spec = _LANGS[language]
+    if not spec.containers or not spec.members:
+        return None
+    boxes = ", ".join(f"{{kind: {k}}}" for k in spec.containers)
+    body = "".join(f"  {line}\n" for line in spec.members.splitlines())
+    return (
+        f"id: lgtmaybe-members\nlanguage: {language}\nrule:\n{body}"
+        "---\n"
+        f"id: lgtmaybe-containers\nlanguage: {language}\nrule: {{any: [{boxes}]}}\n"
+    )
+
+
+def reference_rule(language: str, names: Sequence[str]) -> str:
+    """A rule matching every use of any of *names* in *language*.
+
+    One rule for every name, so a review pays one scan per language rather than
+    one per symbol. The names are identifier-validated by the caller, so the
+    alternation needs no escaping.
+    """
+    kinds_flow = ", ".join(f"{{kind: {k}}}" for k in _LANGS[language].refs)
+    return (
+        "id: lgtmaybe-find-refs\n"
+        f"language: {language}\n"
+        "rule:\n"
+        f"  any: [{kinds_flow}]\n"
+        f"  regex: ^({'|'.join(names)})$\n"
+    )
+
+
 def _present_languages(root: Path) -> tuple[str, ...]:
     """The languages actually present under *root*, by file extension.
 
@@ -209,15 +467,22 @@ def _default_runner(binary: str, rule_yaml: str, target: Path) -> str:
     candidates" rather than raising.
     """
     try:
-        proc = subprocess.run(
-            [binary, "scan", "--inline-rules", rule_yaml, "--json=compact", str(target)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_SCAN_TIMEOUT,
-            check=False,
-        )
+        # The scan runs over untrusted text (boundaries feeds it PR-head files),
+        # so it gets static analysis' scrubbed env, with an empty HOME apart
+        # from the scanned files.
+        with tempfile.TemporaryDirectory(
+            prefix="lgtmaybe-home-", ignore_cleanup_errors=True
+        ) as home:
+            proc = subprocess.run(
+                [binary, "scan", "--inline-rules", rule_yaml, "--json=compact", str(target)],
+                env=scrubbed_env(Path(home)),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_SCAN_TIMEOUT,
+                check=False,
+            )
     except (OSError, subprocess.SubprocessError):
         return ""
     return proc.stdout or ""
@@ -296,26 +561,43 @@ def build_symbol_resolver(
         return root, _present_languages(root)
 
     def resolve(symbol: str) -> list[str]:
-        name = _symbol_name(symbol)
+        name = symbol_name(symbol)
         if name is None:
             return []
         corpus = _corpus()
         if corpus is None:
             return []
         root, languages = corpus
-        found: list[str] = []
-        seen: set[str] = set()
-        for language in languages:
-            if len(found) >= _MAX_CANDIDATES:
-                break
-            stdout = run(binary, rule_yaml(language, _LANGS[language].kinds, name), root)
-            for rel in _parse_paths(stdout, root):
-                if rel in seen:
-                    continue
-                seen.add(rel)
-                found.append(rel)
-                if len(found) >= _MAX_CANDIDATES:
+
+        def defining(wanted: str, *, every: bool) -> list[str]:
+            """The files defining *wanted*; unless *every*, only until the cap is met."""
+            paths: list[str] = []
+            for language in languages:
+                rule = rule_yaml(language, _LANGS[language].kinds, wanted)
+                # Sorted: a parallel scan reports its matches in a different order each run.
+                paths += sorted(set(_parse_paths(run(binary, rule, root), root)))
+                if not every and len(paths) >= _MAX_CANDIDATES:
                     break
+            return list(dict.fromkeys(paths))
+
+        owner = _class_name(symbol)
+        found = defining(name, every=owner is not None)
+        if owner and len(found) > _MAX_CANDIDATES:
+            # A common method name: keep the files that also define its class. None do when
+            # the method is inherited, so send the class and the base that defines it, or,
+            # as in Go, when it is declared beside its type: then send the class and the
+            # other matches, those in its own folder first.
+            classes = defining(owner, every=True)
+            known = [path for path in found if path in classes]
+            if not known:
+                bases = _base_names(root, classes, owner)
+                parents = {path for base in bases for path in defining(base, every=True)}
+                inherited = [path for path in found if path in parents]
+                folders = {Path(path).parent for path in classes}
+                nearest = sorted(found, key=lambda path: Path(path).parent not in folders)
+                known = classes[: _MAX_CANDIDATES - 1] + (inherited or nearest)
+            found = known
+        found = found[:_MAX_CANDIDATES]
         if found:
             _log.info(
                 "ast-grep resolved deferred symbol",
@@ -324,3 +606,58 @@ def build_symbol_resolver(
         return found
 
     return resolve
+
+
+# (ast-grep language, symbol names) -> {name: sorted repo-relative paths using it}.
+ReferenceSearch = Callable[[str, Sequence[str]], dict[str, list[str]]]
+
+
+def build_reference_search(
+    get_root: RootProvider,
+    *,
+    runner: AstGrepRunner | None = None,
+    find_binary: Callable[[], str | None] = _find_binary,
+) -> ReferenceSearch | None:
+    """A search mapping symbol names to the files that USE them, or None.
+
+    The mirror of :func:`build_symbol_resolver`: that one finds where a name is
+    defined, this one where it is referenced (a call, an attribute access, an
+    import). Related-test discovery narrows the answer to test files. Returns None
+    when ast-grep isn't installed. Same corpus posture: ``get_root()`` is resolved
+    once, on first use, and is the trusted base checkout or the local worktree,
+    parsed and never executed.
+
+    Best-effort throughout: an unknown language, a non-identifier name, an absent
+    corpus or any ast-grep failure yields ``{}``.
+    """
+    binary = find_binary()
+    if binary is None:
+        _log.info("ast-grep not found — related-test discovery disabled")
+        return None
+    run = runner or _default_runner
+
+    @functools.cache
+    def _root() -> Path | None:
+        root = get_root()
+        return root.resolve() if root is not None else None
+
+    def search(language: str, names: Sequence[str]) -> dict[str, list[str]]:
+        wanted = [name for name in dict.fromkeys(names) if is_identifier(name)]
+        if language not in _LANGS or not wanted:
+            return {}
+        root = _root()
+        if root is None:
+            return {}
+        found: dict[str, set[str]] = {}
+        for match in iter_matches(run(binary, reference_rule(language, wanted), root)):
+            name, file = match.get("text"), match.get("file")
+            if name not in wanted or not isinstance(file, str):
+                continue
+            try:
+                rel = Path(file).resolve().relative_to(root).as_posix()
+            except ValueError:
+                continue
+            found.setdefault(name, set()).add(rel)
+        return {name: sorted(found[name]) for name in wanted if name in found}
+
+    return search

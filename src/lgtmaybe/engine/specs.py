@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -42,7 +42,7 @@ from pathlib import Path, PurePosixPath
 from lgtmaybe.core.diffparse import walk_diff
 from lgtmaybe.core.logging import get_logger
 
-from . import retrieve
+from . import retrieve, worktree
 
 _log = get_logger(__name__)
 
@@ -51,6 +51,9 @@ _log = get_logger(__name__)
 # above the rest, and sending "the top few" instead would spend a large slice of
 # the budget re-stating specs nobody is delivering.
 MAX_SELECTED = 2
+
+# Bound filesystem probes even when a PR changes thousands of directories.
+_MAX_PROJECT_DIRS = 128
 
 # The whole spec block is capped at this many files across all selected bundles.
 MAX_SPEC_FILES = 8
@@ -85,6 +88,13 @@ _NUMERIC_PREFIX_RE = re.compile(r"^\d+[-_]")
 _SCORE_PR_TOUCHES_SPEC = 4
 _SCORE_BRANCH_NAMES_SPEC = 3
 _SCORE_INTENT_NAMES_SPEC = 2
+# Rank only, never a match on its own. An un-archived change proposal is work in
+# flight, so when a PR names both a proposal and the living spec it amends, the
+# proposal is what the PR delivers. But a repository with thirty proposals in
+# flight is not a PR delivering all thirty: selecting on this alone held every
+# PR in such a repository to the two proposals that sorted first, judged each
+# against a spec it never mentioned, and — once the first filled the spec
+# budget — reported the second as unfit.
 _SCORE_ACTIVE_CHANGE = 1
 
 
@@ -103,12 +113,14 @@ class SpecBundle:
     ``root`` and ``files`` are repo-relative POSIX paths. ``slug`` is the
     directory's own name — the handle that shows up in branch names, commit
     subjects and PR titles, which is what makes it worth matching on.
+    ``configured`` marks a directory only ``spec_paths`` led to.
     """
 
     system: SpecSystem
     slug: str
     root: str
     files: tuple[str, ...]
+    configured: bool = False
 
 
 class _Tree:
@@ -124,13 +136,19 @@ class _Tree:
     Adding the PR's paths here rather than in a second detection pass keeps ONE
     set of layout rules: the ``specs/`` guard, the archive exclusion and the
     reading order cannot drift between a spec that already existed and one this
-    PR introduces. Existence only — no content is read, and the paths are never
-    resolved against the filesystem, so a hostile path cannot escape the root.
+    PR introduces. Only safe, repository-relative paths can drive disk probes.
     """
 
     def __init__(self, root: Path, changed_files: Sequence[str] = ()) -> None:
-        self._root = root
-        self._added = {p for p in changed_files if p}
+        self._root = root.resolve()
+        self._added = {
+            p
+            for p in changed_files
+            if p
+            and not p.startswith("/")
+            and not any(c in p for c in ("\\", ":", "\0"))
+            and ".." not in PurePosixPath(p).parts
+        }
         self._added_dirs = {
             str(parent)
             for p in self._added
@@ -138,11 +156,29 @@ class _Tree:
             if str(parent) != "."
         }
 
+    def openspec_roots(self) -> list[str]:
+        """Probe the root and the first 128 changed-file ancestors outside OpenSpec.
+
+        The limit counts probes, including misses. Prefer shallower directories
+        so deep source trees cannot exhaust the budget before package roots.
+        """
+        projects = sorted(
+            (p for p in self._added_dirs if "openspec" not in PurePosixPath(p).parts),
+            key=lambda p: (p.count("/"), p),
+        )
+        return ["openspec", *(f"{p}/openspec" for p in projects[:_MAX_PROJECT_DIRS])]
+
+    def _inside(self, rel: str) -> bool:
+        try:
+            return (self._root / rel).resolve().is_relative_to(self._root)
+        except (OSError, RuntimeError):
+            return False
+
     def is_file(self, rel: str) -> bool:
-        return rel in self._added or (self._root / rel).is_file()
+        return rel in self._added or (self._inside(rel) and (self._root / rel).is_file())
 
     def is_dir(self, rel: str) -> bool:
-        return rel in self._added_dirs or (self._root / rel).is_dir()
+        return rel in self._added_dirs or (self._inside(rel) and (self._root / rel).is_dir())
 
     def dirs_in(self, rel: str) -> list[str]:
         """Immediate subdirectory names of *rel*, sorted, from disk and the PR."""
@@ -150,8 +186,12 @@ class _Tree:
             PurePosixPath(d).name for d in self._added_dirs if str(PurePosixPath(d).parent) == rel
         }
         parent = self._root / rel
-        if parent.is_dir():
-            names |= {child.name for child in parent.iterdir() if child.is_dir()}
+        if self._inside(rel) and parent.is_dir():
+            names |= {
+                child.name
+                for child in parent.iterdir()
+                if self._inside(f"{rel}/{child.name}") and child.is_dir()
+            }
         return sorted(names)
 
     def spec_files_in(self, rel_root: str) -> tuple[str, ...]:
@@ -182,20 +222,20 @@ def _bundle(
     return SpecBundle(system=system, slug=PurePosixPath(rel_root).name, root=rel_root, files=files)
 
 
-def _detect_openspec(tree: _Tree) -> list[SpecBundle]:
+def _detect_openspec(tree: _Tree, base: str) -> list[SpecBundle]:
     """Active change proposals and living capability specs under ``openspec/``.
 
     Archived changes are deliberately excluded: they describe work that already
     shipped, so holding a PR to one would be judging it against history.
     """
-    if not tree.is_dir("openspec"):
+    if not tree.is_dir(base):
         return []
 
     bundles: list[SpecBundle] = []
-    for name in tree.dirs_in("openspec/changes"):
+    for name in tree.dirs_in(f"{base}/changes"):
         if name == "archive":
             continue
-        rel = f"openspec/changes/{name}"
+        rel = f"{base}/changes/{name}"
         # Delta specs sit one level down, one directory per capability.
         deltas = tuple(
             f"{rel}/specs/{cap}/spec.md"
@@ -206,8 +246,8 @@ def _detect_openspec(tree: _Tree) -> list[SpecBundle]:
         if bundle is not None:
             bundles.append(bundle)
 
-    for capability in tree.dirs_in("openspec/specs"):
-        bundle = _bundle(tree, SpecSystem.openspec, f"openspec/specs/{capability}")
+    for capability in tree.dirs_in(f"{base}/specs"):
+        bundle = _bundle(tree, SpecSystem.openspec, f"{base}/specs/{capability}")
         if bundle is not None:
             bundles.append(bundle)
 
@@ -263,7 +303,7 @@ def _detect_extra(tree: _Tree, patterns: Sequence[str]) -> list[SpecBundle]:
             # the prompt can still name what it is reading.
             bundle = _bundle(tree, _system_for(rel), rel)
             if bundle is not None:
-                bundles.append(bundle)
+                bundles.append(replace(bundle, configured=True))
     return bundles
 
 
@@ -280,17 +320,18 @@ def detect(
 ) -> list[SpecBundle]:
     """Every spec directory in the workspace, across all known layouts.
 
-    A pure filesystem probe — no file body is read and no model is called — so
-    running it on every review costs a handful of ``stat`` calls. An empty
-    result is the common case and means the spec lens never runs.
+    Probe the root and up to 128 ancestors of changed files for OpenSpec.
+    No file body is read and no model is called. An empty result means the spec
+    lens never runs.
     """
     tree = _Tree(root, changed_files)
     bundles = (
-        _detect_openspec(tree)
+        [bundle for base in tree.openspec_roots() for bundle in _detect_openspec(tree, base)]
         + _detect_speckit(tree)
         + _detect_kiro(tree)
-        + _detect_extra(tree, extra_paths)
     )
+    known = {b.root for b in bundles}
+    bundles.extend(b for b in _detect_extra(tree, extra_paths) if b.root not in known)
     if bundles:
         _log.info(
             "spec systems detected",
@@ -321,7 +362,10 @@ def _mentions(text: str, slug: str) -> bool:
     return False
 
 
-def _score(bundle: SpecBundle, changed_files: Sequence[str], branch: str, intent_text: str) -> int:
+def _evidence(
+    bundle: SpecBundle, changed_files: Sequence[str], branch: str, intent_text: str
+) -> int:
+    """What the PR itself says about *bundle*: it edits it, or names it."""
     score = 0
     prefix = f"{bundle.root}/"
     if any(path.startswith(prefix) for path in changed_files):
@@ -330,8 +374,12 @@ def _score(bundle: SpecBundle, changed_files: Sequence[str], branch: str, intent
         score += _SCORE_BRANCH_NAMES_SPEC
     if intent_text and _mentions(intent_text, bundle.slug):
         score += _SCORE_INTENT_NAMES_SPEC
-    if bundle.root.startswith("openspec/changes/"):
-        # An un-archived change proposal is work in flight by definition.
+    return score
+
+
+def _score(bundle: SpecBundle, changed_files: Sequence[str], branch: str, intent_text: str) -> int:
+    score = _evidence(bundle, changed_files, branch, intent_text)
+    if score and PurePosixPath(bundle.root).parent.parts[-2:] == ("openspec", "changes"):
         score += _SCORE_ACTIVE_CHANGE
     return score
 
@@ -349,7 +397,9 @@ def select(
     named after one, or its title/description/commits name one. When nothing
     scores, the answer is usually none — silence beats holding a change to a
     spec it never mentioned. The one exception is a repository with a **single**
-    spec directory, where there is nothing else the PR could be delivering.
+    spec directory, where there is nothing else the PR could be delivering. An
+    un-archived OpenSpec change proposal ranks above a living spec when the PR
+    names both, and is not selected on the strength of being in flight.
     """
     if not bundles:
         return []
@@ -390,19 +440,32 @@ def ticked_tasks(diff: str) -> list[str]:
     return claims
 
 
-def _reader(root: Path, head_texts: Mapping[str, str]) -> Callable[[str], str | None]:
+def _reader(
+    bundles: Sequence[SpecBundle], root: Path, head_texts: Mapping[str, str], local: bool
+) -> Callable[[str], str | None]:
     """Read a spec file: the PR's head text when it has one, else the workspace.
 
     Head text matters because spec-driven development commits the spec in the
     same PR that implements it — reading only the trusted base branch would hand
     the lens the version *before* the requirements it is meant to check. It is
     untrusted, which is why the rendered block is wrapped as untrusted data.
+
+    In a *local* review the reviewed branch can write ``spec_paths``, so a spec
+    found only through it must not be a file git ignores. A hosted review reads a
+    trusted checkout, which git may refuse to list.
     """
-    from_workspace = retrieve.local_file_fetcher(root)
+    configured = {path for bundle in bundles if bundle.configured for path in bundle.files}
+    if local:
+        from_layout = worktree.symlink_safe_file_fetcher(root)
+        from_config = worktree.worktree_file_fetcher(root)
+    else:
+        from_layout = from_config = retrieve.local_file_fetcher(root)
 
     def read(path: str) -> str | None:
         head = head_texts.get(path)
-        return head if head is not None else from_workspace(path)
+        if head is not None:
+            return head
+        return from_config(path) if path in configured else from_layout(path)
 
     return read
 
@@ -413,6 +476,7 @@ def load_spec_files(
     root: Path,
     head_texts: Mapping[str, str],
     budget_tokens: int,
+    local: bool = True,
 ) -> dict[str, str]:
     """Read the selected bundles' files, redacted and inside the token budget.
 
@@ -425,11 +489,52 @@ def load_spec_files(
         return {}
     return retrieve.resolve_needs(
         wanted,
-        _reader(root, head_texts),
+        _reader(bundles, root, head_texts, local),
         already=set(),
         budget_tokens=max(1, budget_tokens),
         max_files=MAX_SPEC_FILES,
     )
+
+
+def unfit_bundles(
+    bundles: Sequence[SpecBundle],
+    contents: Mapping[str, str],
+    *,
+    root: Path,
+    head_texts: Mapping[str, str],
+    budget_tokens: int,
+    local: bool = True,
+) -> tuple[str, ...]:
+    """Roots of the selected bundles no file of which could fit the budget on its own.
+
+    Selected bundles share one budget and one file cap, spent in rank order, so
+    a bundle can end up with no accepted file for two very different reasons:
+    every file it has is larger than the whole budget, or a higher-ranked bundle
+    took the budget first. Only the first is "did not fit" — the lever the
+    summary names for it (split the spec, raise the budget) is right there and
+    wrong for the second, which is rank order doing its job and is logged rather
+    than reported. Each file is costed exactly as the loader charged it.
+    """
+    read = _reader(bundles, root, head_texts, local)
+    unfit: list[str] = []
+    for bundle in bundles:
+        if any(path in contents for path in bundle.files):
+            continue
+        costs = [retrieve.redacted_cost(text) for path in bundle.files if (text := read(path))]
+        if not costs:
+            _log.warning("matched spec has no readable file", extra={"spec": bundle.root})
+        elif min(costs) <= budget_tokens:
+            _log.info(
+                "matched spec lost the spec budget to a higher-ranked spec",
+                extra={
+                    "spec": bundle.root,
+                    "smallest_file_tokens": min(costs),
+                    "budget_tokens": budget_tokens,
+                },
+            )
+        else:
+            unfit.append(bundle.root)
+    return tuple(unfit)
 
 
 _LEAD_IN = (

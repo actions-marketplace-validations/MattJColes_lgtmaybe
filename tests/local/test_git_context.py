@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
-from lgtmaybe.local import local_file_reader, local_pr_context, local_repo_root
+from lgtmaybe.local import (
+    local_file_reader,
+    local_head_file_reader,
+    local_pr_context,
+    local_repo_root,
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -62,6 +69,81 @@ def test_branch_vs_base_ignores_uncommitted_when_not_working(repo: Path) -> None
     assert ctx.changed_files == []
 
 
+# ---------------------------------------------------------------------------
+# head text: the branch diff is base...HEAD, so the engine's text must be
+# HEAD's blob, never the working tree's
+# ---------------------------------------------------------------------------
+
+
+def test_branch_mode_serves_head_text_not_the_working_tree(repo: Path) -> None:
+    """A committed change plus an uncommitted insert above it: the diff is
+    base...HEAD, so serving working-tree text shifted every line the context
+    expansion pads findings with, garbling the code the model saw."""
+    lines = [f"value_{i} = {i}\n" for i in range(1, 36)]
+    (repo / "app.py").write_text("".join(lines), encoding="utf-8")
+    _git(repo, "commit", "-am", "feat: thirty-five lines")
+    lines[29] = "value_30 = 30  # changed\n"  # a committed change at line 30
+    (repo / "app.py").write_text("".join(lines), encoding="utf-8")
+    _git(repo, "commit", "-am", "feat: change line 30")
+    head_text = "".join(lines)
+    # An uncommitted insert of 5 lines at the top shifts the working tree.
+    (repo / "app.py").write_text("# inserted\n" * 5 + head_text, encoding="utf-8")
+
+    ctx = local_pr_context(base="main", working=False, cwd=repo)
+
+    assert "+value_30 = 30  # changed" in ctx.diff
+    assert ctx.file_contents["app.py"] == head_text
+
+
+def test_branch_mode_notes_a_deleted_file(tmp_path: Path) -> None:
+    """A file the branch deletes has no HEAD text to serve, never the stale
+    working-tree copy."""
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "commit.gpgsign", "false")
+    (tmp_path / "gone.py").write_text("x = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", "gone.py")
+    _git(tmp_path, "commit", "-m", "base")  # gone.py exists at the base
+    _git(tmp_path, "checkout", "-b", "feature")
+    _git(tmp_path, "rm", "gone.py")
+    _git(tmp_path, "commit", "-m", "feat: remove gone")
+    (tmp_path / "gone.py").write_text("x = 1\n", encoding="utf-8")  # back, untracked
+
+    ctx = local_pr_context(base="main", working=False, cwd=tmp_path)
+
+    assert "gone.py" in ctx.changed_files
+    assert "gone.py" not in ctx.file_contents
+
+
+@pytest.mark.parametrize("mode", ["working", "uncommitted"])
+def test_dirty_modes_still_read_the_working_tree(repo: Path, mode: str) -> None:
+    """--working and --uncommitted review the worktree, so their head text stays
+    the working tree's; only branch mode switched to HEAD's blob."""
+    (repo / "app.py").write_text("value_1 = 1\nvalue_2 = 2\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "feat: two lines")
+    dirty = "# inserted\n" * 5 + "value_1 = 1\nvalue_2 = 2\n"
+    (repo / "app.py").write_text(dirty, encoding="utf-8")
+
+    ctx = local_pr_context(working=mode == "working", uncommitted=mode == "uncommitted", cwd=repo)
+
+    assert ctx.file_contents["app.py"] == dirty
+
+
+def test_head_file_reader_refuses_paths_that_escape_the_root(repo: Path) -> None:
+    """The head reader promises the working-tree reader's interface, traversal
+    guard included. Git resolves ``HEAD:../x`` against its cwd, so from a
+    subdirectory it serves a blob for a climbing path; the reader must refuse
+    the path itself, never hand it to git."""
+    (repo / "pkg").mkdir()
+    (repo.parent / "outside.py").write_text("secret = 1\n", encoding="utf-8")
+
+    read = local_head_file_reader(repo / "pkg")
+
+    assert read("../app.py") is None  # git would serve this one
+    assert read("../outside.py") is None
+
+
 def test_repo_name_from_remote(repo: Path) -> None:
     _git(repo, "remote", "add", "origin", "git@github.com:owner/myrepo.git")
     (repo / "app.py").write_text("def f():\n    return 2\n")
@@ -77,11 +159,31 @@ def test_not_a_git_repo_raises(tmp_path: Path) -> None:
         local_pr_context(base="main", working=False, cwd=tmp_path)
 
 
+def test_git_timeout_raises_local_git_error(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hung git raises the module's own error naming the command; the CLI
+    layer converts it into a clean ClickException (asserted at the cli seam)."""
+    import lgtmaybe.local as local_mod
+    from lgtmaybe.local import LocalGitError
+
+    def hanging_run(*args: object, **kwargs: object) -> NoReturn:
+        raise subprocess.TimeoutExpired(cmd=["git"], timeout=120)
+
+    monkeypatch.setattr(local_mod.subprocess, "run", hanging_run)
+
+    # Not a ValueError subclass: this module's `except ValueError` fallbacks
+    # (repo root, branch, default base) must degrade on a git failure, never
+    # swallow a hung git.
+    assert not issubclass(LocalGitError, ValueError)
+
+    with pytest.raises(LocalGitError, match=r"git log --format=%s timed out"):
+        local_mod._git(repo, "log", "--format=%s")
+
+
 def test_default_base_falls_back_to_head_with_no_main_master_or_remote(tmp_path: Path) -> None:
     """A repo with no remote and no main/master branch resolves the base to HEAD
     (an empty comparison) rather than raising — the last link in the fallback
     chain origin/HEAD → origin/main → origin/master → main → master → HEAD."""
-    from lgtmaybe.local import _default_base
+    from lgtmaybe.local import default_base
 
     _git(tmp_path, "init", "-b", "trunk")
     _git(tmp_path, "config", "user.email", "t@example.com")
@@ -91,7 +193,7 @@ def test_default_base_falls_back_to_head_with_no_main_master_or_remote(tmp_path:
     _git(tmp_path, "add", "app.py")
     _git(tmp_path, "commit", "-m", "base")
 
-    assert _default_base(tmp_path) == "HEAD"
+    assert default_base(tmp_path) == "HEAD"
 
 
 def test_branch_mode_collects_commit_subjects(repo: Path) -> None:
@@ -475,3 +577,137 @@ def test_repo_name_falls_back_to_the_directory_name_outside_a_repo(tmp_path: Pat
     from lgtmaybe.local import _repo_name
 
     assert _repo_name(tmp_path) == tmp_path.name
+
+
+# ---------------------------------------------------------------------------
+# The user's git config cannot reshape the diff we parse
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),  # working mode renders `c/a.py w/a.py`
+        ("color.diff", "always"),
+        ("diff.external", "true"),  # an external diff tool replaces the patch
+    ],
+)
+@pytest.mark.parametrize("mode", ["branch", "working", "uncommitted"])
+def test_user_diff_config_does_not_change_the_patch_shape(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str, mode: str
+) -> None:
+    """Every changed path parses out of the patch whatever the user's ~/.gitconfig says.
+
+    The parser reads `a/<path> b/<path>` headers of plain text; a prefix, colour
+    or external-diff setting used to leave ``changed_files`` empty, which left
+    every finding unanchored.
+    """
+    if mode == "branch":
+        (repo / "app.py").write_text("def f():\n    return 2\n")
+        _git(repo, "commit", "-am", "change")
+    else:
+        (repo / "app.py").write_text("def f():\n    return 2\n")
+    (repo / "new.py").write_text("x = 1\n")  # untracked: the --no-index path
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", key)
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", value)
+
+    ctx = local_pr_context(
+        base="main" if mode == "branch" else None,
+        working=mode == "working",
+        uncommitted=mode == "uncommitted",
+        cwd=repo,
+    )
+
+    expected = ["app.py"] if mode == "branch" else ["app.py", "new.py"]
+    assert ctx.changed_files == expected
+    assert "+    return 2" in ctx.diff
+    assert "\x1b[" not in ctx.diff
+
+
+@pytest.mark.parametrize("mode", ["branch", "working", "uncommitted"])
+def test_a_textconv_filter_cannot_rewrite_the_patch_content(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Porcelain `git diff` runs `diff.<driver>.textconv` by default, so a user's
+    filter rewrote the hunk lines the review saw, untracked files included."""
+    if mode == "branch":
+        (repo / "app.py").write_text("def f():\n    return 2\n")
+        _git(repo, "commit", "-am", "change")
+    else:
+        (repo / "app.py").write_text("def f():\n    return 2\n")
+    (repo / "new.py").write_text("x = 1\n")
+    # Untracked, so it never shows up as a changed file itself.
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("*.py diff=shout\n")
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.shout.textconv")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "tr a-z A-Z <")
+
+    ctx = local_pr_context(
+        base="main" if mode == "branch" else None,
+        working=mode == "working",
+        uncommitted=mode == "uncommitted",
+        cwd=repo,
+    )
+
+    assert "+    return 2" in ctx.diff
+    assert "RETURN" not in ctx.diff
+
+
+@pytest.mark.parametrize("working", [False, True])
+def test_unknown_base_names_the_ref_and_the_fix(repo: Path, working: bool) -> None:
+    # Raw `git rev-parse` output advises `--`, which lgtmaybe cannot take.
+    with pytest.raises(ValueError) as excinfo:
+        local_pr_context(base="nope-branch", working=working, cwd=repo)
+
+    message = str(excinfo.value)
+    assert "base ref 'nope-branch' not found" in message
+    assert "git fetch" in message
+    assert "ambiguous argument" not in message
+
+
+def test_annotated_base_tag_records_the_commit_id(repo: Path) -> None:
+    _git(repo, "tag", "-a", "--no-sign", "release", "-m", "release")
+
+    ctx = local_pr_context(base="release", cwd=repo)
+
+    assert ctx.base_sha == _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("working", [False, True])
+def test_base_ref_is_data_even_when_it_looks_like_a_git_option(repo: Path, working: bool) -> None:
+    _git(repo, "update-ref", "refs/heads/-topic", "HEAD")
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "change")
+
+    ctx = local_pr_context(base="-topic", working=working, cwd=repo)
+
+    assert ctx.changed_files == ["app.py"]
+    assert ctx.commit_messages == ["change"]
+
+
+def test_default_base_still_falls_back_to_head_before_first_commit(tmp_path: Path) -> None:
+    from lgtmaybe.local import default_base
+
+    _git(tmp_path, "init", "-b", "trunk")
+    assert default_base(tmp_path) == "HEAD"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids this file name")
+def test_a_name_git_still_quotes_arrives_as_the_real_path(repo: Path) -> None:
+    """core.quotePath=false leaves a double quote quoted. The added line
+    "++ b/uv.lock" is file content and must not become the path."""
+    path = 'app".py'
+    text = '"""\n++ b/uv.lock\n"""\nvalue = 1\n'
+    (repo / path).write_text(text, encoding="utf-8")
+    _git(repo, "add", path)
+    _git(repo, "commit", "-m", "feat: add a quoted name")
+
+    ctx = local_pr_context(base="main", working=False, cwd=repo)
+
+    assert ctx.changed_files == [path]
+    assert ctx.file_contents.get(path) == text

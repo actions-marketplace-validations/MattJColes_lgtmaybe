@@ -11,7 +11,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .models import ActiveFinding, PRContext, ProviderResult, ReviewConfig, ReviewFinding
+from .models import (
+    ActiveFinding,
+    LinkedWorkItems,
+    PRContext,
+    ProviderResult,
+    ReviewConfig,
+    ReviewFinding,
+    ReviewSubmission,
+)
 
 # A chat message in the provider-neutral shape litellm expects.
 Message = dict[str, str]
@@ -101,6 +109,28 @@ class ProviderInputTooLarge(Exception):
     """
 
 
+class DiffUnavailable(Exception):
+    """Part of the gateway contract: the host will not serve the change's diff.
+
+    GitHub answers the ``.diff`` media type with **406 Not Acceptable** once a
+    pull request passes 300 files or 20,000 lines — a limit of the host, not a
+    transport fault, so no retry and no other token changes the answer. Fetching
+    the diff via the API is the only way the reviewer ever reads PR content
+    (never a checkout, which is what keeps ``pull_request_target`` safe), so with
+    it refused there is nothing to review.
+
+    Named so the CLI can tell it from every other fetch failure: those are
+    reported as a failed review and exit non-zero, this one is disclosed as a
+    review that did not happen — a notice carrying the host's reason, nothing
+    stamped complete, exit zero. A silent LGTM would be the bug; so would a
+    red job for a PR the reviewer was never able to look at.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class ProviderClient(Protocol):
     """Port: an LLM backend that returns a normalised completion."""
 
@@ -124,14 +154,15 @@ class ReviewGateway(Protocol):
         """Fetch the PR diff and metadata via API (never check out PR code)."""
         ...
 
-    def post_review(
-        self, findings: list[ReviewFinding], summary: str, diff: str | None = None
-    ) -> None:
+    def post_review(self, submission: ReviewSubmission) -> None:
         """Post batched inline comments + one summary, idempotently.
 
-        ``diff`` is the already-fetched PR diff used to map findings to inline
-        positions; when omitted the adapter re-fetches it. Callers that already
-        hold the context should pass it to avoid a redundant round-trip.
+        Everything the post acts on rides ``submission``: the findings and
+        summary, the PR diff they anchor to (None: the adapter re-fetches it),
+        the completed head (None: stamp nothing, resolve nothing), the diff
+        fingerprint, the incremental scope and the validated-fixed allowlist.
+        An adapter reads the fields its host supports and ignores the rest, and
+        keeps none of them after the call.
         """
         ...
 
@@ -192,11 +223,30 @@ class SupportsDiagram(Protocol):
 
 
 @runtime_checkable
+class SupportsConversation(Protocol):
+    """Read the comments already on the change's conversation."""
+
+    def list_conversation_comments(self) -> list[tuple[str, str]]:
+        """Every conversation comment as ``(author, body)``, oldest first."""
+        ...
+
+
+@runtime_checkable
+class SupportsWorkItems(Protocol):
+    """Read the issues the change closes or says it is part of."""
+
+    def list_work_items(self, description: str) -> LinkedWorkItems:
+        """Issues of the change's own repository; raises when the main lookup fails."""
+        ...
+
+
+@runtime_checkable
 class SupportsIncremental(Protocol):
     """Review only the commits pushed since the last successful review.
 
     Requires somewhere durable to stamp a watermark (in practice an editable
-    bot comment) and an API for the diff between two commits.
+    bot comment, written by ``post_review`` from ``ReviewSubmission.completed_sha``)
+    and an API for the diff between two commits.
     """
 
     def last_reviewed_sha(self) -> str | None:
@@ -211,29 +261,47 @@ class SupportsIncremental(Protocol):
         """Unified diff between two commits, or None when not comparable."""
         ...
 
-    def mark_reviewed(self, head_sha: str | None) -> None:
-        """Stamp ``head_sha`` as reviewed (success path only)."""
+
+@runtime_checkable
+class SupportsDiffFingerprint(SupportsIncremental, Protocol):
+    """Stamp the whole change's diff fingerprint beside the watermark.
+
+    A new head whose diff fingerprints the same as the reviewed one (a rebase
+    that only moved a stacked pull request onto its merged parent) then has
+    nothing new to review. A refinement of incremental review: the fingerprint
+    is only compared against the head ``last_reviewed_sha`` names. It is
+    written from ``ReviewSubmission.diff_fingerprint``.
+    """
+
+    def last_reviewed_diff(self) -> str | None:
+        """The fingerprint stamped with ``last_reviewed_sha``, or None."""
         ...
 
-    def set_incremental_scope(self, paths: set[str] | None) -> None:
-        """Limit resolve-on-fix to the files this increment re-reviewed."""
-        ...
+
+@runtime_checkable
+class SupportsScanManifests(Protocol):
+    """Ask the gateway to also fetch dependency-manifest text for scanning.
+
+    Split from ``SupportsIncremental`` (issue #774): Gitea and Azure DevOps
+    serve manifest text without offering incremental review, so the two grow
+    separately.
+    """
 
     def set_scan_manifests(self, enabled: bool) -> None:
-        """Ask the gateway to also fetch dependency-manifest text for scanning."""
+        """Fetch dependency-manifest head text on the next context fetch."""
         ...
 
 
 @runtime_checkable
 class SupportsThreadResolution(Protocol):
-    """Reply in, and resolve, the conversations opened by earlier findings."""
+    """Reply in, and resolve, the conversations opened by earlier findings.
+
+    The caller nominates which threads to resolve through
+    ``ReviewSubmission.validated_fixed_threads``.
+    """
 
     def list_active_findings(self) -> list[ActiveFinding]:
         """Open finding conversations, keyed by their hidden ids."""
-        ...
-
-    def set_validated_fixed_threads(self, thread_ids: set[str]) -> None:
-        """Nominate the threads confirmed fixed and safe to resolve."""
         ...
 
     def reply_in_thread(self, thread_id: str, body: str) -> None:
@@ -264,11 +332,87 @@ class SupportsChecks(Protocol):
 
 
 @runtime_checkable
+class SupportsPermissions(Protocol):
+    """Tell whether a user may push — the bar for running a slash command."""
+
+    def has_repo_write(self, login: str) -> bool:
+        """Whether *login* has write (or higher) access; False when unverifiable."""
+        ...
+
+
+@runtime_checkable
 class SupportsFeedback(Protocol):
     """Read 👎 reactions so a rejected finding stops being resurfaced."""
 
     def list_downvoted_fingerprints(self) -> set[str]:
         """Fingerprints of findings downvoted by someone with write access."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Optional provider capabilities
+# ---------------------------------------------------------------------------
+#
+# The mirror image of the gateway groups above, probed by the ENGINE on the
+# ``ProviderClient`` adapter. One protocol, not one per method: these are the
+# adapter-side halves of the engine's recovery steps (fitting the batching
+# budget, the schema-less re-ask, the truncation ladder) and of disclosing which
+# model answered, and the engine decides which step to take. Kept together so
+# the engine's real dependency on the adapter is visible in one place. A step an
+# adapter cannot take is answered with its neutral value (None, True, a no-op),
+# never by leaving the method out.
+#
+# What a call LOST on the way to the model (its schema, its temperature) is not
+# here: it rides each ``ProviderResult`` (or a failed call's exception, see
+# ``models.stamp_degradation``), so the engine tallies it per review and an
+# adapter shared by two reviews never reports one's drop in the other.
+#
+# The member names are the ones the engine calls, so renaming one on the adapter
+# breaks the conformance test in ``tests/test_ports.py`` instead of silently
+# disabling the recovery step behind a ``getattr`` probe.
+
+
+@runtime_checkable
+class SupportsRecovery(Protocol):
+    """The adapter-side steps the engine's recovery and disclosure lean on."""
+
+    @property
+    def model(self) -> str:
+        """The resolved primary model, compared with ``ProviderResult.model``
+        to tell when a second model answered."""
+        ...
+
+    def input_budget(self) -> int | None:
+        """The model's usable prompt window, or None when the adapter cannot say."""
+        ...
+
+    def sends_response_format(self, model: str) -> bool:
+        """Whether calls to ``model`` are still sending ``response_format``."""
+        ...
+
+    def drop_response_format(self, model: str, why: str) -> None:
+        """Step ``model``'s structured output down a rung from now on."""
+        ...
+
+    def lower_reasoning_effort(self) -> dict[str, Any] | None:
+        """Per-call opts one effort level down, or None when there is no lower level."""
+        ...
+
+    def disable_reasoning(self) -> dict[str, Any] | None:
+        """Per-call opts with reasoning off, or None when it cannot switch."""
+        ...
+
+    def escalate_model(self) -> str | None:
+        """The resolved fallback model, or None when none is configured."""
+        ...
+
+
+@runtime_checkable
+class SupportsRaisedCeiling(Protocol):
+    """Optional even for adapters that implement SupportsRecovery."""
+
+    def raise_output_ceiling(self) -> tuple[int, dict[str, Any]] | None:
+        """The usual output cap and the larger retry's options, if available."""
         ...
 
 

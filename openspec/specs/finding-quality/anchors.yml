@@ -1,10 +1,22 @@
-# ast-grep anchors for finding-quality — see "Living specs" in CLAUDE.md.
+# ast-grep anchors for finding-quality — see "Living specs" in AGENTS.md.
 
 quality.reflect:
   rule:
     kind: function_definition
     has: { field: name, regex: '^reflect_findings$' }
   files: [src/lgtmaybe/engine/**/*.py]
+
+quality.reflect-grounding:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^_grounding_block$' }
+  files: [src/lgtmaybe/engine/reflect.py]
+
+quality.reflect-spec:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^_spec_evidence_block$' }
+  files: [src/lgtmaybe/engine/reflect.py]
 
 quality.verdicts:
   rule:
@@ -22,13 +34,19 @@ quality.learned-feedback:
   rule:
     kind: function_definition
     has: { field: name, regex: '^_apply_learned_feedback$' }
-  files: [src/lgtmaybe/cli/**/*.py]
+  files: [src/lgtmaybe/review.py]
 
 quality.rules:
   rule:
     kind: function_definition
     has: { field: name, regex: '^apply_finding_rules$' }
   files: [src/lgtmaybe/engine/**/*.py]
+
+quality.co-change:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^broken_rules$' }
+  files: [src/lgtmaybe/engine/cochange.py]
 
 quality.symbol-resolution:
   - rule:
@@ -39,6 +57,16 @@ quality.symbol-resolution:
       kind: function_definition
       has: { field: name, regex: '^build_symbol_resolver$' }
     files: [src/lgtmaybe/engine/**/*.py]
+  - rule:
+      kind: function_definition
+      has: { field: name, regex: '^symbol_context$' }
+    files: [src/lgtmaybe/engine/symbol_slice.py]
+
+quality.file-outline:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^outline_context$' }
+  files: [src/lgtmaybe/engine/symbol_slice.py]
 
 quality.failure-scenario:
   rule:
@@ -56,4 +84,28 @@ quality.lens-bound:
   rule:
     kind: function_definition
     has: { field: name, regex: '^_stamp_and_bound$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+quality.self-talk:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^is_self_talk$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+quality.conflicts:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^resolve_conflicts$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+quality.worth-the-churn:
+  rule:
+    kind: assignment
+    has: { field: left, regex: '^_REFLECT_SYSTEM$' }
+  files: [src/lgtmaybe/engine/reflect.py]
+
+quality.broad-drop:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^_drop_broad_findings$' }
   files: [src/lgtmaybe/engine/**/*.py]

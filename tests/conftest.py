@@ -10,7 +10,21 @@ should fail. Clear them by default; a test that needs one sets it explicitly via
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
+
+# litellm resolves its model-capability map by DOWNLOADING
+# model_prices_and_context_window.json at import time unless this is set, so
+# `supports_prompt_caching(...)` answers from whatever upstream published today
+# rather than from anything uv.lock pins. That turned a green commit red with no
+# code change when two openrouter entries stopped declaring prompt caching. Pin
+# the suite to the map shipped with the locked litellm, so the assertions are a
+# function of the lockfile. `setdefault`, so a deliberate live-map run still
+# works: `LITELLM_LOCAL_MODEL_COST_MAP=False uv run pytest`.
+#
+# This must precede every import below that can pull in litellm.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+from pathlib import Path  # noqa: E402
 
 import pytest
 import yaml
@@ -52,6 +66,11 @@ _PROVIDER_CRED_ENV = (
     # GLM / Zhipu AI (zai)
     "ZAI_API_KEY",
     "ZAI_API_BASE",
+    # ChatGPT subscription (chatgpt): litellm's token file and Codex endpoint
+    "CHATGPT_TOKEN_DIR",
+    "CHATGPT_AUTH_FILE",
+    "CHATGPT_API_BASE",
+    "OPENAI_CHATGPT_API_BASE",
     # Ambient AWS creds (bedrock)
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -74,13 +93,89 @@ _PROVIDER_CRED_ENV = (
 
 
 @pytest.fixture(autouse=True)
-def _isolate_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_provider_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Start every test from a clean, credential-free environment."""
     for var in _PROVIDER_CRED_ENV:
         monkeypatch.delenv(var, raising=False)
+    # Unset, the ChatGPT sign-in is read from the developer's home directory, so
+    # point it at an empty per-test directory instead.
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt-tokens"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_registered_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test's fixture key (``"k"``) must not redact every later test's log line."""
+    from lgtmaybe.core import logging as lgtmaybe_logging
+
+    monkeypatch.setattr(lgtmaybe_logging, "_secrets", set(lgtmaybe_logging._secrets))
 
 
 @pytest.fixture(autouse=True)
 def _isolate_working_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep tests independent of files in the developer's checkout."""
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_installed_analyzers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep engine runs independent of which linters happen to be installed.
+
+    Static analysis is on by default, so every review would otherwise spawn
+    whatever ruff / mypy / semgrep sits on PATH and feed its hints into the
+    prompt the test asserts on. The engine's runner returns nothing here; a test
+    about static analysis patches ``lgtmaybe.engine.stages.run_static_analysis``
+    itself, and ``tests/engine/test_static_analysis.py`` calls the real runner
+    directly.
+    """
+    monkeypatch.setattr("lgtmaybe.engine.stages.run_static_analysis", lambda files, cfg: [])
+    monkeypatch.setattr("lgtmaybe.engine.stages.run_contract_analysis", lambda head, base, cfg: [])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep tests independent of the developer's ~/.config/lgtmaybe/config.yml.
+
+    There is no built-in provider, so a real user config would silently supply
+    one and turn a "nothing configured" test green (or a configured one red).
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
+
+@pytest.fixture(autouse=True)
+def _authenticated_posting_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The HTTP fixture token belongs to the bot unless a test owns its identity boundary.
+
+    GitHub's token is Actions' (``github-actions[bot]``); Gitea's and GitLab's
+    ``/user`` lookups answer ``lgtmaybe-bot`` (GitLab: user id 99, unless the test
+    mocks the route itself), so a fixture comment is "ours" only when it names
+    that author.
+    """
+    import json
+
+    import httpx
+
+    original = httpx.Client.send
+
+    def send(client, request, **kwargs):
+        if (
+            request.method == "POST"
+            and str(request.url) == "https://api.github.com/graphql"
+            and json.loads(request.content).get("query") == "query { viewer { login } }"
+        ):
+            return httpx.Response(
+                200, json={"data": {"viewer": {"login": "github-actions[bot]"}}}, request=request
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/user":
+            return httpx.Response(200, json={"login": "lgtmaybe-bot"}, request=request)
+        if request.method == "GET" and request.url.path == "/api/v4/user":
+            # A test that mocks this route itself (respx) answers it; otherwise
+            # the default identity does.
+            try:
+                return original(client, request, **kwargs)
+            except Exception:  # noqa: BLE001 — unmocked or unreachable: use the default
+                return httpx.Response(
+                    200, json={"id": 99, "username": "lgtmaybe-bot"}, request=request
+                )
+        return original(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "send", send)

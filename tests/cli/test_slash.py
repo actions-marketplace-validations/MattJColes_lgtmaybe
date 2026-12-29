@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from lgtmaybe.cli import main
@@ -183,7 +184,7 @@ class TestDispatch:
 
     def test_describe_upserts_the_description_comment(self):
         """/describe goes through the idempotent describe upsert, and an
-        unstructured model reply falls back to the raw text body."""
+        unstructured model reply falls back to the escaped prose body."""
         github = FakeGitHub()
         provider = FakeProvider(
             result=ProviderResult(text="## Summary\nAdds a thing.", input_tokens=1, output_tokens=1)
@@ -250,7 +251,7 @@ class TestDispatch:
                 "notes": "",
             }
         )
-        from lgtmaybe.core.models import DescribeResult, DiagramResult, HighImpactResult
+        from lgtmaybe.core.schemas import DescribeResult, DiagramResult, HighImpactResult
 
         provider = FakeProvider(
             results_by_schema={
@@ -282,12 +283,20 @@ class TestDispatch:
         assert "```mermaid" in body
 
 
-def _write_event(tmp_path: Path, body: str) -> Path:
+def _write_event(
+    tmp_path: Path,
+    body: str,
+    *,
+    user: dict | None = None,
+    action: str | None = None,
+) -> Path:  # type: ignore[type-arg]
     event = {
-        "comment": {"body": body},
+        "comment": {"body": body, "user": {"login": "maintainer"} if user is None else user},
         "issue": {"number": 7, "pull_request": {"url": "x"}},
         "repository": {"full_name": "org/repo"},
     }
+    if action is not None:
+        event["action"] = action
     path = tmp_path / "event.json"
     path.write_text(json.dumps(event))
     return path
@@ -334,6 +343,80 @@ class TestCommentCommand:
         assert github.posted == []
         assert len(github.comments) == 1
         assert "guards against null" in github.comments[0]
+
+    @pytest.mark.parametrize("user", [{"login": "drive-by"}, {}], ids=["no-write", "no-login"])
+    def test_a_commenter_without_write_access_cannot_run_a_command(
+        self, tmp_path, monkeypatch, user
+    ):
+        """Anyone can comment on a public PR; only a writer may spend the model.
+
+        The example workflows gate on author_association, but a workflow edited
+        without that `if:` (or Gitea's, which only checks the body) must not
+        hand a stranger the reviewer — so the command path checks too.
+        """
+
+        class NoCalls(FakeProvider):
+            def complete(self, *args, **kwargs):
+                pytest.fail("an unauthorised command must not call the model")
+
+        github = FakeGitHub()
+        provider = NoCalls()
+        self._patch_build(monkeypatch, github, FakeEngine(provider), provider)
+        event = _write_event(tmp_path, "/ask why the check?", user=user)
+
+        result = CliRunner().invoke(
+            main,
+            ["comment", "--event-path", str(event), "--provider", "ollama", "--model", "llama3"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "write access" in result.output
+        assert github.posted == []
+        assert github.comments == []
+
+    def test_a_gateway_that_cannot_check_access_runs_nothing(self, tmp_path, monkeypatch):
+        """Fail closed: an unverifiable commenter is an unauthorised one."""
+
+        class Unverifiable(FakeGitHub):
+            has_repo_write = None  # type: ignore[assignment]
+
+        github = Unverifiable()
+        provider = FakeProvider()
+        self._patch_build(monkeypatch, github, FakeEngine(provider), provider)
+        event = _write_event(tmp_path, "/review")
+
+        result = CliRunner().invoke(
+            main,
+            ["comment", "--event-path", str(event), "--provider", "ollama", "--model", "llama3"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert github.posted == []
+
+    @pytest.mark.parametrize("action", ["edited", "deleted"])
+    def test_an_edited_or_deleted_comment_runs_no_command(self, tmp_path, monkeypatch, action):
+        """An ``edited``/``deleted`` issue_comment re-carries the original body
+        and author, so a workflow without ``types: [created]`` would otherwise
+        re-run a paid review on a maintainer tidying an old comment.
+        """
+
+        class NoCalls(FakeProvider):
+            def complete(self, *args, **kwargs):
+                pytest.fail("a stale comment event must not call the model")
+
+        github = FakeGitHub()
+        provider = NoCalls()
+        self._patch_build(monkeypatch, github, FakeEngine(provider), provider)
+        event = _write_event(tmp_path, "/review", action=action)
+
+        result = CliRunner().invoke(
+            main,
+            ["comment", "--event-path", str(event), "--provider", "ollama", "--model", "llama3"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert github.posted == []
+        assert github.comments == []
 
     def test_non_command_comment_is_ignored(self, tmp_path, monkeypatch):
         github = FakeGitHub()
@@ -545,3 +628,44 @@ class TestAskRelaysProseThatMerelyQuotesJson:
         """Stripping the fence must not turn a fenced *answer* into a refusal."""
         answer = "```\nNo — it dereferences before the None check.\n```"
         assert self._ask(answer) == answer
+
+
+@pytest.mark.parametrize("structured", [True, False], ids=["json", "prose"])
+@pytest.mark.parametrize(
+    ("answer", "posted"),
+    [
+        pytest.param(
+            "See <!-- lgtmaybe-diagram:a/m --><!-- lgtmaybe-diagrammed:bbbbbbb --> here.",
+            "See  here.",
+            id="markers",
+        ),
+        pytest.param(
+            "<!-<!-- lgtmaybe-diff:x -->- lgtmaybe-reviewed:bbbbbbb -->Done.",
+            "Done.",
+            id="nested",
+        ),
+        pytest.param(
+            "<!-- lgtmaybe-incomplete -->",
+            "I couldn't produce a valid answer. Please try again.",
+            id="nothing-left",
+        ),
+    ],
+)
+def test_an_ask_answer_is_posted_without_hidden_markers(
+    answer: str, posted: str, structured: bool
+) -> None:
+    """The answer is model text shaped by the PR. A marker in it would be read
+    back as review state from a comment the bot wrote."""
+    github = FakeGitHub()
+    text = json.dumps({"answer": answer}) if structured else answer
+    provider = FakeProvider(result=ProviderResult(text=text, input_tokens=1, output_tokens=1))
+
+    dispatch(
+        parse_command("/ask what is in this file?"),
+        github=github,
+        engine=FakeEngine(provider),
+        provider=provider,
+        cfg=_cfg(),
+    )
+
+    assert github.comments == [posted]

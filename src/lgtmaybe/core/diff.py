@@ -16,14 +16,56 @@ on an expanded-context-only line).
 Skip filter: lockfiles, minified bundles, vendored/generated paths, generated
 LLM-index corpora (llms.txt / llms-full.txt), and binary files are dropped before
 review to save tokens and avoid noise.
+
+Diff fingerprint: what a rebase leaves alone, so a stacked PR rebased onto its
+merged parent is not reviewed again.
+
+Line change: whether the line a finding comment was posted on was replaced or
+removed since, for forges that expose no "outdated" flag of their own.
+
+Reverse patch: one file's base text, rebuilt from its head text and the PR's
+own patch, so a tool that compares two versions sees exactly the PR's change.
 """
 
 from __future__ import annotations
 
+import hashlib
+import re
+from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
-from lgtmaybe.core.diffparse import walk_diff
+from lgtmaybe.core.diffparse import parse_hunk_header, patch_header, walk_diff
+
+# ---------------------------------------------------------------------------
+# Diff fingerprint
+# ---------------------------------------------------------------------------
+
+# A hunk header's line ranges. The text after the closing ``@@`` (the enclosing
+# function git names) is kept: it is part of what a reviewer reads.
+_HUNK_RANGES = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+# Hex characters a fingerprint keeps. The marker that stamps one
+# (`core.comment.REVIEWED_DIFF_MARKER`) is built from this, so the two cannot
+# drift into a marker that never matches.
+DIFF_FINGERPRINT_LENGTH = 16
+
+
+def diff_fingerprint(diff: str) -> str:
+    """A short hash of a unified diff that survives a rebase of the same edits.
+
+    When the PR below a stacked PR merges, GitHub rebases the one above: its
+    head commit changes, but its diff shows the same edits, at line numbers and
+    blob ids the new base moved. Those two are left out (``index`` lines and the
+    hunk ranges); every changed, context and header line stays in, so any edit a
+    reviewer would read changes the hash. Lines split on ``\\n`` alone, as
+    ``core/diffparse`` does.
+    """
+    kept = [
+        _HUNK_RANGES.sub("@@", line) for line in diff.split("\n") if not line.startswith("index ")
+    ]
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:DIFF_FINGERPRINT_LENGTH]
+
 
 # ---------------------------------------------------------------------------
 # Commentable-line index
@@ -238,6 +280,62 @@ def is_reviewable(path: str) -> bool:
     return not any(fnmatchcase(path, pattern) for pattern in _SKIP_GLOB_PATTERNS)
 
 
+# Binary formats the skip filter lets through, whose "binary" rendering is what a
+# reader expects. Only the not-reviewed notice consults this: the files are
+# still reviewed as before.
+_EXPECTED_BINARY_EXTENSIONS = frozenset(
+    {
+        # Images
+        ".avif",
+        ".heic",
+        ".heif",
+        ".icns",
+        ".psd",
+        ".tif",
+        # Archives
+        ".br",
+        ".lz4",
+        ".tbz2",
+        ".tgz",
+        ".txz",
+        ".whl",
+        ".zst",
+        # Media and fonts
+        ".aac",
+        ".flac",
+        ".m4a",
+        ".m4v",
+        ".opus",
+        ".otf",
+        ".ttc",
+        ".webm",
+        # Office documents
+        ".docx",
+        ".odp",
+        ".ods",
+        ".odt",
+        ".pptx",
+        ".xlsx",
+    }
+)
+
+# Lines that stand where the hunks of a binary file would be. Every line inside a
+# hunk carries a ``+``, ``-`` or space prefix, so file content cannot match.
+_BINARY_MARKER = re.compile(r"^(?:Binary files .+ differ|GIT binary patch)$", re.MULTILINE)
+
+
+def hides_content(path: str, patch: str) -> bool:
+    """Whether one file's *patch* withholds content a reader would expect to see.
+
+    git calls a file binary because of what is in it (a single NUL byte is
+    enough) or because ``.gitattributes`` says so, so a source file can arrive
+    with none of its code. Images, archives and the like are expected to.
+    """
+    if PurePosixPath(path).suffix.lower() in _EXPECTED_BINARY_EXTENSIONS:
+        return False
+    return _BINARY_MARKER.search(patch) is not None
+
+
 def is_scannable_manifest(path: str) -> bool:
     """Whether *path* is a dependency manifest or lockfile worth scanning.
 
@@ -250,3 +348,106 @@ def is_scannable_manifest(path: str) -> bool:
     if name in _LOCKFILES or name in _MANIFESTS:
         return True
     return name.startswith("requirements") and name.endswith(".txt")
+
+
+def is_deleted_patch(patch: str) -> bool:
+    """Whether one file's *patch* deletes the file.
+
+    Read from the new side being ``/dev/null`` or from git's ``deleted file
+    mode`` line, which is the only sign for an empty or binary file.
+    """
+    header = patch_header(patch)
+    return "\n+++ /dev/null" in header or "\ndeleted file mode" in header
+
+
+def is_added_patch(patch: str) -> bool:
+    """Whether one file's *patch* adds the file."""
+    header = patch_header(patch)
+    return "\n--- /dev/null" in header or "\nnew file mode" in header
+
+
+# ---------------------------------------------------------------------------
+# Line change between two revisions
+# ---------------------------------------------------------------------------
+
+
+def line_changed(before: str, after: str, line: int) -> bool:
+    """Whether 1-based ``line`` of ``before`` was replaced or removed in ``after``.
+
+    The "outdated" half of resolve-on-fix on a forge that has no such flag. A
+    line that only moved (an insertion above it) is not changed, and a line
+    outside ``before`` is no evidence either way, so it reads as unchanged.
+    """
+    old_lines = before.split("\n")
+    if line < 1 or line > len(old_lines):
+        return False
+    matcher = SequenceMatcher(None, old_lines, after.split("\n"), autojunk=False)
+    return any(
+        tag in ("replace", "delete") and i1 < line <= i2
+        for tag, i1, i2, _j1, _j2 in matcher.get_opcodes()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Reverse patch
+# ---------------------------------------------------------------------------
+
+
+def reverse_patch(head: str, patch: str) -> str | None:
+    """The base text of one file: *patch* reverse-applied to its *head* text.
+
+    The base is the PR's own merge base, not the base branch's tip: a tip that
+    moved on since the branch was cut would read its new lines as lines the PR
+    removed. No checkout, so it works on every forge.
+
+    Returns None for a new file (nothing existed before) and for any patch that
+    does not fit the head text exactly: a context or added line that differs, a
+    hunk out of order, or a hunk shorter than its header claims (a truncated
+    patch). Guessing a base would invent a change the PR never made. A patch with
+    no hunks (a pure rename or mode change) leaves the text as it was.
+    """
+    if is_added_patch(patch):
+        return None
+    head_lines = head.removesuffix("\n").split("\n") if head else []
+    base: list[str] = []
+    cursor = 0  # head lines consumed so far
+    lines = patch.removesuffix("\n").split("\n")
+    i = 0
+    while i < len(lines):
+        hunk = parse_hunk_header(lines[i])
+        i += 1
+        if hunk is None:
+            continue
+        # A zero-length side names the line BEFORE the hunk, not its first line.
+        start = hunk.new_start if hunk.new_len == 0 else hunk.new_start - 1
+        if not cursor <= start <= len(head_lines):
+            return None
+        base.extend(head_lines[cursor:start])
+        cursor = start
+        if len(base) != (hunk.old_start if hunk.old_len == 0 else hunk.old_start - 1):
+            return None
+        old_left, new_left = hunk.old_len, hunk.new_len
+        while old_left or new_left:
+            if i >= len(lines):
+                return None
+            line = lines[i]
+            i += 1
+            if line.startswith("\\"):  # "\ No newline at end of file"
+                continue
+            mark, text = line[:1], line[1:]
+            on_head = cursor < len(head_lines) and head_lines[cursor] == text
+            if mark == "-" and old_left:
+                base.append(text)
+                old_left -= 1
+            elif mark == "+" and new_left and on_head:
+                cursor += 1
+                new_left -= 1
+            elif mark in (" ", "") and old_left and new_left and on_head:
+                base.append(text)
+                cursor += 1
+                old_left -= 1
+                new_left -= 1
+            else:
+                return None
+    base.extend(head_lines[cursor:])
+    return "\n".join(base) + ("\n" if base and head.endswith("\n") else "")

@@ -16,9 +16,17 @@ import httpx
 import litellm
 import pytest
 
-from lgtmaybe.core.models import ReviewResult, attempts_of, is_unrecoverable
+from lgtmaybe.core.models import (
+    Provider,
+    RerunResult,
+    ReviewResult,
+    attempts_of,
+    is_unrecoverable,
+    temperature_dropped_on,
+)
 from lgtmaybe.core.ports import ProviderTruncated
 from lgtmaybe.providers import litellm_provider as provider_module
+from lgtmaybe.providers.factory import build_provider
 from lgtmaybe.providers.litellm_provider import (
     _EFFORT_FLOOR,
     _EFFORT_LADDER,
@@ -380,6 +388,34 @@ class TestTemperatureRejection:
         assert result.text == "ok without temperature"
         assert seen_temperatures == [0.0, "absent", "absent"]
 
+    def test_bedrocks_unsupported_field_wording_is_recognised(self) -> None:
+        """Bedrock refuses the whole field ("doesn't support the temperature
+        field") for models litellm's capability map does not know yet, such as
+        amazon.ergo-1.0, so drop_params never removed it."""
+        good = _fake_response("ok without temperature")
+        seen: list[Any] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            seen.append(kwargs.get("temperature", "absent"))
+            if "temperature" in kwargs:
+                raise RuntimeError(
+                    'litellm.BadRequestError: BedrockException - {"message":"This model '
+                    "doesn't support the temperature field. Remove temperature and try "
+                    'again."}'
+                )
+            return good
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            result = provider.complete(
+                [{"role": "user", "content": "hi"}],
+                "bedrock/us.amazon.ergo-1.0",
+                temperature=0.0,
+            )
+
+        assert result.text == "ok without temperature"
+        assert seen == [0.0, "absent"]
+
     def test_unrelated_bad_request_is_not_swallowed(self) -> None:
         """A non-temperature error must still propagate, not be retried bare."""
         with patch("litellm.completion", side_effect=RuntimeError("invalid api key")):
@@ -559,6 +595,32 @@ class TestOutputCeilingTruncation:
             result = provider.complete([{"role": "user", "content": "hi"}], "openrouter/deepseek")
 
         assert result.text == '{"findings": []}'
+
+    def test_a_fallback_rescue_still_reports_what_the_primary_lost(self) -> None:
+        """The primary's requests went out without the temperature, so the call
+        as a whole lost it, even though the fallback that answered kept it."""
+        primary = "bedrock/us.openai.gpt-5.5"  # the route strips a non-1 temperature
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if kwargs["model"] == primary:
+                return self._truncated()
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider(fallback_model="openai/gpt-4o", temperature=0.0)
+            result = provider.complete([{"role": "user", "content": "hi"}], primary)
+
+        assert result.model == "openai/gpt-4o"
+        assert result.temperature_dropped
+
+    def test_a_failed_fallback_carries_what_the_primary_lost(self) -> None:
+        primary = "bedrock/us.openai.gpt-5.5"
+        with patch("litellm.completion", return_value=self._truncated()):
+            provider = LiteLLMProvider(fallback_model="openai/gpt-4o", temperature=0.0)
+            with pytest.raises(ProviderTruncated) as exc_info:
+                provider.complete([{"role": "user", "content": "hi"}], primary)
+
+        assert temperature_dropped_on(exc_info.value)
 
     def test_stop_finish_reason_is_untouched(self) -> None:
         response = SimpleNamespace(
@@ -741,6 +803,28 @@ class TestSchemaAsToolFallback:
         # and the enforcement is worth nothing.
         assert seen[1]["tool_choice"]["function"]["name"] == tool["name"]
 
+    def test_a_retrieval_rerun_schema_keeps_withdraw_on_every_route(self) -> None:
+        """The re-run's `RerunResult` is a `ReviewResult` subclass, derived from
+        the class like the first call's: on Bedrock both the pruned
+        `response_format` and the forced tool call still carry `withdraw`."""
+        seen: list[dict[str, Any]] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            seen.append(kwargs)
+            return self._rejects_response_format()(*args, **kwargs)
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            provider.complete(
+                [{"role": "user", "content": "hi"}], self.MODEL, response_format=RerunResult
+            )
+
+        pruned = seen[0]["response_format"]["json_schema"]["schema"]
+        assert "withdraw" in pruned["properties"]
+        assert "Withdrawal" in pruned["$defs"]
+        tool = seen[1]["tools"][0]["function"]["parameters"]
+        assert "withdraw" in tool["properties"]
+
     def test_the_answer_comes_from_the_tool_call_arguments(self) -> None:
         """Under a forced tool call the findings ride in the arguments, and the
         message content is empty — reading only content reports every lens as
@@ -780,11 +864,11 @@ class TestSchemaAsToolFallback:
         telling the user structured output was lost."""
         with patch("litellm.completion", side_effect=self._rejects_response_format()):
             provider = LiteLLMProvider()
-            provider.complete(
+            result = provider.complete(
                 [{"role": "user", "content": "hi"}], self.MODEL, response_format=ReviewResult
             )
 
-        assert provider.schema_dropped() is False
+        assert result.schema_dropped is False
         assert provider.sends_response_format(self.MODEL) is True
 
     def test_a_route_that_refuses_tools_too_falls_back_to_plain(self) -> None:
@@ -816,7 +900,7 @@ class TestSchemaAsToolFallback:
 
         assert result.text == '{"findings": []}'
         assert seen == ["rf", "tools", "plain"]
-        assert provider.schema_dropped() is True
+        assert result.schema_dropped is True
 
     def test_a_tool_mode_reply_with_no_tool_call_falls_back_to_plain(self) -> None:
         """A route can accept ``tools`` and ignore them. An empty content with no
@@ -913,7 +997,7 @@ class TestSchemaAsToolFallback:
 
         with patch("litellm.completion", side_effect=side_effect):
             provider = LiteLLMProvider()
-            provider.complete(
+            result = provider.complete(
                 [{"role": "user", "content": "hi"}],
                 self.MODEL,
                 response_format=ReviewResult,
@@ -921,7 +1005,7 @@ class TestSchemaAsToolFallback:
             )
 
         assert seen == [caller_tools, caller_tools]
-        assert provider.schema_dropped() is True
+        assert result.schema_dropped is True
 
     def test_a_callers_tool_call_does_not_become_the_answer(self) -> None:
         """Reading arguments off any tool call would hijack a reply that answered
@@ -1390,6 +1474,29 @@ class TestFailFastOnPermanentErrors:
 
         assert calls == 1
 
+    def test_response_with_no_choices_fails_fast_with_a_named_error(self) -> None:
+        """An HTTP-200 body with an empty ``choices`` list (seen from a
+        misbehaving OpenAI-compatible endpoint) used to surface as a bare
+        ``IndexError`` out of ``response.choices[0]`` and burn the whole retry
+        ladder; the same body comes back every time, so it must fail once and
+        name itself."""
+        calls = 0
+
+        def no_choices(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=0),
+            )
+
+        with patch("litellm.completion", side_effect=no_choices):
+            provider = LiteLLMProvider()
+            with pytest.raises(provider_module.ProviderReturnedNoChoices, match="no choices"):
+                provider.complete([{"role": "user", "content": "hi"}], "openai/gpt-4o")
+
+        assert calls == 1
+
     def test_transient_error_retries_up_to_max_attempts(self) -> None:
         """A transient error is retried, but no more than _MAX_ATTEMPTS times."""
         calls = 0
@@ -1491,6 +1598,34 @@ class TestFailFastOnPermanentErrors:
 
 
 class TestFallback:
+    def test_the_same_model_keeps_one_transient_retry_budget(self) -> None:
+        provider = LiteLLMProvider(model="openai/gpt-4o", fallback_model="openai/gpt-4o")
+        with (
+            patch("tenacity.nap.time.sleep"),
+            patch("litellm.completion", side_effect=RuntimeError("transient")) as request,
+            pytest.raises(RuntimeError, match="transient") as caught,
+        ):
+            provider.complete([{"role": "user", "content": "hi"}], "gpt-4o")
+
+        assert request.call_count == attempts_of(caught.value) == _MAX_ATTEMPTS
+
+    def test_a_slot_already_using_the_fallback_pays_for_one_truncation(self) -> None:
+        provider = build_provider(Provider.openrouter, "org/review", fallback_model="org/strong")
+        with patch("litellm.completion", return_value=_truncated_response()) as request:
+            with pytest.raises(ProviderTruncated) as caught:
+                provider.complete([{"role": "user", "content": "hi"}], "org/strong")
+
+        assert request.call_count == attempts_of(caught.value) == 1
+        assert caught.value.output_tokens == 32768
+
+    def test_a_different_slot_can_still_fall_back_to_the_review_model(self) -> None:
+        provider = build_provider(Provider.openrouter, "org/review", fallback_model="org/review")
+        with patch("litellm.completion", side_effect=[_truncated_response(), _fake_response()]):
+            result = provider.complete([{"role": "user", "content": "hi"}], "org/review-mini")
+
+        assert result.model == "openrouter/org/review"
+        assert result.attempts == 2
+
     def test_primary_fails_hard_fallback_model_is_used(self) -> None:
         """After primary exhausts retries, fallback model is tried."""
         fallback_response = _fake_response("fallback result")
@@ -1525,7 +1660,7 @@ class TestFallback:
 class TestRateLimitBackoff:
     """A capacity 429 is a rate *window*, not a blip.
 
-    The generic ladder (`initial=0.1, max=5`, tenacity's default `jitter=1`) puts
+    The generic ladder (`multiplier=0.1, max=5`, tenacity's default `jitter=1`) puts
     all four attempts inside about four seconds, which is nothing against a
     per-minute limit — every attempt lands in the same window and fails
     identically. So a rate limit waits on its own, much longer, ladder, and
@@ -1723,6 +1858,38 @@ class TestPermanenceIsVisibleToTheEngine:
                 LiteLLMProvider().complete([{"role": "user", "content": "hi"}], "openai/m")
 
         assert is_unrecoverable(caught.value)
+
+    def test_a_failing_degradation_report_never_masks_the_real_error(self) -> None:
+        """Working out what a failed call lost is disclosure. If it raises, the
+        provider's own error must still propagate with its stamps, not be
+        replaced by the disclosure's."""
+
+        def bad_key(*args: Any, **kwargs: Any) -> Any:
+            raise litellm.AuthenticationError(
+                message="invalid api key", model="m", llm_provider="openai"
+            )
+
+        with (
+            patch("litellm.completion", side_effect=bad_key),
+            patch.object(LiteLLMProvider, "_degradation", side_effect=RuntimeError("map exploded")),
+            pytest.raises(litellm.AuthenticationError) as caught,
+        ):
+            LiteLLMProvider().complete([{"role": "user", "content": "hi"}], "openai/m")
+
+        assert attempts_of(caught.value) == 1
+        assert is_unrecoverable(caught.value)
+        assert not temperature_dropped_on(caught.value)
+
+    def test_a_failing_degradation_report_never_fails_a_good_call(self) -> None:
+        with (
+            patch("litellm.completion", return_value=_fake_response('{"findings": []}')),
+            patch.object(LiteLLMProvider, "_degradation", side_effect=RuntimeError("map exploded")),
+        ):
+            result = LiteLLMProvider().complete([{"role": "user", "content": "hi"}], "openai/m")
+
+        assert result.text == '{"findings": []}'
+        assert not result.schema_dropped
+        assert not result.temperature_dropped
 
     def test_a_capacity_rate_limit_is_not_stamped(self) -> None:
         """Transient: the engine's rescue wave should still get its go."""
@@ -2193,6 +2360,66 @@ class TestSteppingReasoningEffortDown:
         assert provider.default_opts["reasoning_effort"] == "high"
 
 
+class TestSwitchingReasoningOff:
+    """The rung below the step-down, for a model whose thinking is a switch.
+
+    GLM 5.3 through OpenRouter treats `low` and `minimal` alike — both spent a
+    12,288-token ceiling on thought, ten retries in eleven — so the one graded
+    step the engine takes lands nowhere. Off is the setting that moves it, and
+    the adapter answers it in the same provider shape as the step-down.
+    """
+
+    def test_a_flat_effort_switches_off(self) -> None:
+        provider = LiteLLMProvider(model="openai/gpt-5.5", reasoning_effort="medium")
+
+        assert provider.disable_reasoning() == {"reasoning_effort": "none"}
+
+    def test_already_off_has_nothing_to_switch(self) -> None:
+        provider = LiteLLMProvider(model="openai/gpt-5.5", reasoning_effort="none")
+
+        assert provider.disable_reasoning() is None
+
+    def test_default_can_still_be_switched_off(self) -> None:
+        """`default` names no rung to step DOWN from, but off is not a step —
+        it is a position, and it is well-defined whatever the route decided."""
+        provider = LiteLLMProvider(model="openai/gpt-5.5", reasoning_effort="default")
+
+        assert provider.disable_reasoning() == {"reasoning_effort": "none"}
+
+    def test_openrouters_nested_object_switches_off_in_place(self) -> None:
+        provider = LiteLLMProvider(
+            model="openrouter/z-ai/glm-5.3-flash",
+            extra_body={"reasoning": {"effort": "low"}, "provider": {"sort": "latency"}},
+        )
+
+        assert provider.disable_reasoning() == {
+            "extra_body": {
+                "reasoning": {"effort": "none"},
+                "provider": {"sort": "latency"},
+            }
+        }
+
+    def test_an_unset_effort_on_openrouter_switches_off_nested(self) -> None:
+        provider = LiteLLMProvider(model="openrouter/z-ai/glm-5.3-flash")
+
+        assert provider.disable_reasoning() == {"extra_body": {"reasoning": {"effort": "none"}}}
+
+    def test_an_incapable_flat_route_gets_no_switch(self) -> None:
+        """Same rule as the floor: a param the route would strip re-sends the
+        request that just failed."""
+        provider = LiteLLMProvider(model="openai/gpt-5.5")
+        provider._effort_override_supported = False
+
+        assert provider.disable_reasoning() is None
+
+    def test_switching_off_is_an_override_not_a_mutation(self) -> None:
+        provider = LiteLLMProvider(model="openai/gpt-5.5", reasoning_effort="high")
+
+        provider.disable_reasoning()
+
+        assert provider.default_opts["reasoning_effort"] == "high"
+
+
 class TestSchemaDropIsVisibleAndScoped:
     """Dropping ``response_format`` silently downgrades every later call to
     prompt-instructed JSON, and a weaker model then plausibly answers in prose —
@@ -2264,37 +2491,44 @@ class TestSchemaDropIsVisibleAndScoped:
         review and reflect slots all share it. Scoped to the instance, a
         rejection by ANY of them silently downgrades the rest — a quality
         regression on the strong model triggered by a model it never ran."""
-        primary = "bedrock/us.anthropic.claude-opus-4-8"
-        fallback = "openai/gpt-4o"
+        primary = "us.anthropic.claude-opus-4-8"
+        reflect = "us.anthropic.claude-haiku-4-5"
         seen: list[tuple[str, bool]] = []
 
         def side_effect(*args: Any, **kwargs: Any) -> Any:
             has_rf = "response_format" in kwargs
             seen.append((kwargs["model"], has_rf))
-            if has_rf and kwargs["model"] == primary:
+            if has_rf and kwargs["model"] == f"bedrock/{primary}":
                 raise litellm.BadRequestError(
                     message=self.BEDROCK_400, model=kwargs["model"], llm_provider="bedrock"
                 )
             return _fake_response('{"findings": []}')
 
-        # No pinned model: one instance, two model slots, exactly as the factory
-        # builds it for triage_model / model / reflect_model.
+        # One factory-built instance, two model slots: the review model and the
+        # reflect model, each named by its raw cfg string as the engine does.
         with patch("litellm.completion", side_effect=side_effect):
-            provider = LiteLLMProvider()
+            provider = build_provider(Provider.bedrock, primary)
             provider.complete([{"role": "user", "content": "a"}], primary, response_format={"x": 1})
-            provider.complete(
-                [{"role": "user", "content": "b"}], fallback, response_format={"x": 1}
-            )
+            provider.complete([{"role": "user", "content": "b"}], reflect, response_format={"x": 1})
 
-        assert (fallback, True) in seen, "the second model never rejected anything"
+        assert (f"bedrock/{reflect}", True) in seen, "the second model never rejected anything"
 
-    def test_the_drop_is_queryable_for_the_review_notice(self) -> None:
+    def test_the_drop_rides_the_call_s_result_for_the_review_notice(self) -> None:
         model = "bedrock/us.anthropic.claude-opus-4-8"
         with patch("litellm.completion", side_effect=self._rejecting(reject_model=model)):
             provider = LiteLLMProvider()
-            assert provider.schema_dropped() is False
-            provider.complete([{"role": "user", "content": "a"}], model, response_format={"x": 1})
-            assert provider.schema_dropped() is True
+            result = provider.complete(
+                [{"role": "user", "content": "a"}], model, response_format={"x": 1}
+            )
+        assert result.schema_dropped is True
+
+    def test_the_adapter_keeps_no_run_report_for_the_engine_to_read_back(self) -> None:
+        """The drop is reported per call, never as adapter state: one adapter
+        serves every review in the process, so a "dropped this run" flag here
+        leaked one review's drop into the next one's summary."""
+        provider = LiteLLMProvider()
+        assert not hasattr(provider, "schema_dropped")
+        assert not hasattr(provider, "temperature_dropped")
 
     def test_the_engine_can_ask_for_the_drop_and_later_calls_honour_it(self) -> None:
         """The one trigger the adapter cannot see for itself: a reply that
@@ -2330,7 +2564,11 @@ class TestSchemaDropIsVisibleAndScoped:
         provider.drop_response_format("claude-haiku-4.5", "unparseable-output")
 
         assert provider.sends_response_format("claude-haiku-4.5") is False
-        assert provider.schema_dropped() is True
+        with patch("litellm.completion", return_value=_fake_response('{"findings": []}')):
+            result = provider.complete(
+                [{"role": "user", "content": "a"}], "claude-haiku-4.5", response_format={"x": 1}
+            )
+        assert result.schema_dropped is True
 
 
 class TestTheFloorRespectsRouteCapability:
@@ -2353,14 +2591,6 @@ class TestTheFloorRespectsRouteCapability:
 
         assert provider.lower_reasoning_effort() is None
 
-    def test_an_unknown_route_still_gets_the_floor(self) -> None:
-        """Fail OPEN. litellm's map does not know the newest models — precisely
-        the set that truncates this way — so treating silence as "cannot" would
-        withhold the retry from the models it was built for."""
-        provider = LiteLLMProvider(model="openai/gpt-5.5")
-
-        assert provider.lower_reasoning_effort() == {"reasoning_effort": _EFFORT_FLOOR}
-
     def test_openrouter_ignores_the_capability_answer(self) -> None:
         """The nested object never passes through litellm's param mapping, so
         drop_params cannot strip it — OpenRouter takes it regardless of model."""
@@ -2381,6 +2611,132 @@ class TestTheFloorRespectsRouteCapability:
         )
 
         assert provider.lower_reasoning_effort() == {"reasoning_effort": "medium"}
+
+
+class TestTheLadderStepsOnlyToLevelsTheModelAccepts:
+    """litellm's map records which efforts a model takes, and its default.
+
+    A rung the model refuses is either a 400 or — under `drop_params` — the
+    request that just failed, re-sent and billed twice. So where the map
+    declares the set, the step lands on the next level DOWN that the model
+    accepts; where it declares nothing, the ladder is exactly what it was.
+    """
+
+    _NO_MINIMAL = frozenset({"none", "low", "medium", "high", "xhigh"})
+    _NO_OFF = frozenset({"minimal", "low", "medium", "high"})
+
+    def test_an_undeclared_rung_is_skipped_on_the_way_down(self) -> None:
+        """gpt-5.5 takes `none` but not `minimal`: from `low` the next level it
+        accepts is off."""
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.5", reasoning_effort="low", effort_levels=self._NO_MINIMAL
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "none"}
+
+    def test_max_steps_down_to_the_next_level_the_model_accepts(self) -> None:
+        """A model that takes `low`, `high` and `max` has no `xhigh` to land on."""
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.5",
+            reasoning_effort="max",
+            effort_levels=frozenset({"low", "high", "max"}),
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "high"}
+
+    def test_no_declared_level_below_steps_nowhere(self) -> None:
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.5",
+            reasoning_effort="low",
+            effort_levels=frozenset({"low", "medium", "high"}),
+        )
+
+        assert provider.lower_reasoning_effort() is None
+
+    def test_the_nested_shape_skips_undeclared_rungs_too(self) -> None:
+        provider = LiteLLMProvider(
+            model="openrouter/openai/gpt-5.5",
+            extra_body={"reasoning": {"effort": "low"}},
+            effort_levels=self._NO_MINIMAL,
+        )
+
+        assert provider.lower_reasoning_effort() == {
+            "extra_body": {"reasoning": {"effort": "none"}}
+        }
+
+    def test_a_model_that_cannot_switch_off_gets_no_switch(self) -> None:
+        provider = LiteLLMProvider(
+            model="azure/gpt-5", reasoning_effort="medium", effort_levels=self._NO_OFF
+        )
+
+        assert provider.disable_reasoning() is None
+
+    def test_a_model_that_can_switch_off_still_does(self) -> None:
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.5", reasoning_effort="medium", effort_levels=self._NO_MINIMAL
+        )
+
+        assert provider.disable_reasoning() == {"reasoning_effort": "none"}
+
+    def test_the_floor_is_kept_when_it_is_below_a_known_default(self) -> None:
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.5", effort_levels=self._NO_MINIMAL, default_effort="medium"
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": _EFFORT_FLOOR}
+
+    def test_a_default_at_the_floor_steps_below_it(self) -> None:
+        """Stepping to `low` from a model already reasoning at `low` re-sends
+        the request that just failed — so the step goes one declared rung
+        under the default instead."""
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.5", effort_levels=self._NO_MINIMAL, default_effort="low"
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "none"}
+
+    def test_a_default_at_the_bottom_steps_nowhere(self) -> None:
+        """gpt-5.1 reasons at `none` by default: the floor would be a step UP."""
+        provider = LiteLLMProvider(
+            model="openai/gpt-5.1",
+            effort_levels=frozenset({"none", "low", "medium", "high"}),
+            default_effort="none",
+        )
+
+        assert provider.lower_reasoning_effort() is None
+        assert provider.disable_reasoning() is None
+
+    def test_an_undeclared_floor_under_a_known_default_takes_the_next_rung(self) -> None:
+        provider = LiteLLMProvider(
+            model="openai/kimi",
+            effort_levels=frozenset({"none", "medium", "high"}),
+            default_effort="high",
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "medium"}
+
+    def test_a_known_default_with_no_declared_set_uses_the_whole_ladder(self) -> None:
+        provider = LiteLLMProvider(model="openai/gpt-5.5", default_effort="low")
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "minimal"}
+
+    def test_an_undeclared_floor_with_an_unknown_default_rounds_down(self) -> None:
+        """Rounding UP from the floor would most likely land on the model's own
+        default — the identical request again."""
+        provider = LiteLLMProvider(
+            model="openai/gpt-5", effort_levels=frozenset({"minimal", "medium", "high"})
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "minimal"}
+
+    @pytest.mark.parametrize("model", ["openai/gpt-5.5", "openai/x"])
+    def test_an_undeclared_model_keeps_todays_ladder(self, model: str) -> None:
+        """No levels and no default resolved: the plain ladder decides, whatever
+        the model string names."""
+        provider = LiteLLMProvider(model=model, reasoning_effort="low")
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "minimal"}
+        assert provider.disable_reasoning() == {"reasoning_effort": "none"}
 
 
 class TestOpenAICompatibleToolRejectionWording:
@@ -2592,6 +2948,58 @@ class TestBedrockRejectedReasoningEffort:
         assert "response_format" not in seen[-1]
 
 
+class TestARefusedStepDownKeepsTheConfiguredEffort:
+    """A step-down retry can land on a level the model refuses when litellm's map
+    declares none: from `max` it tries `xhigh`. That refusal is about the retry's
+    level, so later calls must still go out at the configured one."""
+
+    REFUSAL = "reasoning_effort xhigh is not supported for this model"
+
+    def test_the_next_call_still_sends_the_configured_effort(self) -> None:
+        sent: list[str | None] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            sent.append(kwargs.get("reasoning_effort"))
+            if kwargs.get("reasoning_effort") == "xhigh":
+                raise litellm.BadRequestError(
+                    message=self.REFUSAL, model=kwargs["model"], llm_provider="openai"
+                )
+            return _fake_response('{"findings": []}')
+
+        messages = [{"role": "user", "content": "hi"}]
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider(model="openai/vendor-model", reasoning_effort="max")
+            step_down = provider.lower_reasoning_effort()
+            assert step_down == {"reasoning_effort": "xhigh"}
+            provider.complete(messages, "ignored", **step_down)
+            provider.complete(messages, "ignored")
+
+        assert sent == ["xhigh", None, "max"]
+
+    def test_a_refused_configured_effort_is_not_sent_again(self) -> None:
+        """Refusing the configured level itself is remembered, so only the first
+        call pays for the rejected request."""
+        sent: list[str | None] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            sent.append(kwargs.get("reasoning_effort"))
+            if "reasoning_effort" in kwargs:
+                raise litellm.BadRequestError(
+                    message="reasoning_effort max is not supported for this model",
+                    model=kwargs["model"],
+                    llm_provider="openai",
+                )
+            return _fake_response('{"findings": []}')
+
+        messages = [{"role": "user", "content": "hi"}]
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider(model="openai/vendor-model", reasoning_effort="max")
+            provider.complete(messages, "ignored")
+            provider.complete(messages, "ignored")
+
+        assert sent == ["max", None, None]
+
+
 def _truncated_response() -> Any:
     """A reply the route cut off at the output ceiling."""
     return SimpleNamespace(
@@ -2690,6 +3098,10 @@ class TestExplicitModelOverride:
 
     def test_escalate_model_is_none_without_one_configured(self) -> None:
         assert LiteLLMProvider(model="openrouter/deepseek").escalate_model() is None
+
+    def test_the_primary_model_is_not_an_escalation_target(self) -> None:
+        provider = build_provider(Provider.openrouter, "org/review", fallback_model="org/review")
+        assert provider.escalate_model() is None
 
     def test_an_override_routes_the_call(self) -> None:
         called: list[str] = []
@@ -2795,3 +3207,363 @@ class TestThinkingTemperatureRejection:
 
         assert result.text == "ok without temperature"
         assert seen == [0.0, "absent"]
+
+
+class TestTheSchemaLadderIsNeverSkipped:
+    """Structured output degrades one rung at a time — schema → forced tool call
+    → prompt-instructed JSON — and every trigger has to walk it.
+
+    Only the 400-rejection path did. An empty reply and an engine-reported
+    unparseable reply both jumped straight to the floor, which made a single
+    blip on one lens cost enforcement for every later call of the run: the fan-out
+    shares one provider instance and the drop is keyed by model, never lifted.
+    Bedrock is where it bit — the forced tool call is the mechanism its Converse
+    endpoint actually implements, and it was the rung being skipped."""
+
+    MODEL = "bedrock/us.anthropic.claude-opus-5"
+
+    def test_an_empty_schema_reply_demotes_to_the_tool_call_first(self) -> None:
+        seen: list[str] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                seen.append("rf")
+                return _fake_response("")
+            if "tools" in kwargs:
+                seen.append("tools")
+                return _tool_call_response('{"findings": []}')
+            seen.append("plain")
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            result = provider.complete(
+                [{"role": "user", "content": "hi"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert result.text == '{"findings": []}'
+        assert seen == ["rf", "tools"], "the tool rung must be tried before the floor"
+        assert result.schema_dropped is False, "enforcement was kept, so no downgrade notice"
+
+    def test_an_empty_tool_mode_reply_then_reaches_the_floor(self) -> None:
+        """One rung per observation. A model answering empty under the tool call
+        too has no mechanism left, and that IS the downgrade."""
+        seen: list[str] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                seen.append("rf")
+                return _fake_response("")
+            if "tools" in kwargs:
+                seen.append("tools")
+                return _fake_response("")
+            seen.append("plain")
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            provider.complete(
+                [{"role": "user", "content": "a"}], self.MODEL, response_format=ReviewResult
+            )
+            result = provider.complete(
+                [{"role": "user", "content": "b"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert result.text == '{"findings": []}'
+        assert seen == ["rf", "tools", "tools", "plain"]
+        assert result.schema_dropped is True
+
+    def test_one_empty_reply_does_not_cost_the_rest_of_the_run(self) -> None:
+        """The regression this class exists for: a single blip used to send every
+        later call of the fan-out out with no schema at all."""
+        calls = {"n": 0}
+        seen: list[str] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            if "response_format" in kwargs:
+                seen.append("rf")
+                return _fake_response("" if calls["n"] == 1 else '{"findings": []}')
+            if "tools" in kwargs:
+                seen.append("tools")
+                return _tool_call_response('{"findings": []}')
+            seen.append("plain")
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            results = [
+                provider.complete(
+                    [{"role": "user", "content": "a"}], self.MODEL, response_format=ReviewResult
+                )
+                for _ in range(4)
+            ]
+
+        assert "plain" not in seen, "every call stayed schema-enforced"
+        assert not any(result.schema_dropped for result in results)
+
+    def test_the_engine_s_ask_demotes_to_the_tool_call_first(self) -> None:
+        """``drop_response_format`` is the engine reporting a reply that parsed
+        to nothing useful. That is evidence against the mechanism in play, not
+        against structured output as a whole — so it steps down one rung."""
+        seen: list[str] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                seen.append("rf")
+                return _fake_response("prose, not findings")
+            if "tools" in kwargs:
+                seen.append("tools")
+                return _tool_call_response('{"findings": []}')
+            seen.append("plain")
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider(model=self.MODEL)
+            provider.complete(
+                [{"role": "user", "content": "a"}], self.MODEL, response_format=ReviewResult
+            )
+            provider.drop_response_format(self.MODEL, "unparseable-output")
+            assert provider.sends_response_format(self.MODEL) is True
+            result = provider.complete(
+                [{"role": "user", "content": "b"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert seen == ["rf", "tools"]
+        assert result.schema_dropped is False
+
+    def test_a_second_ask_reaches_the_floor(self) -> None:
+        seen: list[str] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                seen.append("rf")
+            elif "tools" in kwargs:
+                seen.append("tools")
+            else:
+                seen.append("plain")
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider(model=self.MODEL)
+            provider.complete(
+                [{"role": "user", "content": "a"}], self.MODEL, response_format=ReviewResult
+            )
+            provider.drop_response_format(self.MODEL, "unparseable-output")
+            provider.drop_response_format(self.MODEL, "unparseable-output")
+            assert provider.sends_response_format(self.MODEL) is False
+            result = provider.complete(
+                [{"role": "user", "content": "b"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert seen == ["rf", "plain"]
+        assert result.schema_dropped is True
+
+    def test_an_ask_with_no_expressible_schema_goes_straight_to_the_floor(self) -> None:
+        """A ``response_format`` carrying no JSON Schema cannot become a tool at
+        all, so that rung does not exist and pretending it does would leave the
+        model sending the shape the engine just rejected."""
+        provider = LiteLLMProvider(model="openai/gpt-4o")
+
+        provider.drop_response_format("openai/gpt-4o", "unparseable-output")
+
+        assert provider.sends_response_format("openai/gpt-4o") is False
+
+
+class TestLitellmsOwnToolConversionRefused:
+    """Most Bedrock models have no native structured-output support in litellm's
+    map, so litellm silently rewrites ``response_format`` into ITS own forced
+    ``json_tool_call`` — a tool this adapter never sees in ``kwargs``.
+
+    When Bedrock refuses that shape the refusal names ``toolConfig`` /
+    ``toolChoice``, which the ``response_format`` matcher does not know, and
+    ``_is_schema_tool`` is False because the tool was never ours. Neither
+    recovery fired, the 400 is permanent, and the lens died outright — the exact
+    failure the tool fallback was built to prevent, on the models that need it
+    most."""
+
+    MODEL = "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0"
+
+    def _refuses_tools_with(self, message: str) -> Any:
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                raise litellm.BadRequestError(
+                    message=f"litellm.BadRequestError: BedrockException - {message}",
+                    model=kwargs["model"],
+                    llm_provider="bedrock",
+                )
+            return _fake_response('{"findings": []}')
+
+        return side_effect
+
+    def test_a_named_field_refusal_degrades_instead_of_failing(self) -> None:
+        side_effect = self._refuses_tools_with(
+            '{"message":"The model returned the following errors: '
+            'toolConfig.toolChoice: Extra inputs are not permitted"}'
+        )
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            result = provider.complete(
+                [{"role": "user", "content": "hi"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert result.text == '{"findings": []}'
+        assert result.schema_dropped is True
+
+    def test_a_prose_refusal_of_forced_tool_choice_is_recognised(self) -> None:
+        """Bedrock does not always name the field. "tool choice" with a space
+        carries none of the spellings the matcher knew, so the 400 read as
+        unrelated and killed the call."""
+        side_effect = self._refuses_tools_with(
+            "This model doesn't support tool choice of type tool"
+        )
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            result = provider.complete(
+                [{"role": "user", "content": "hi"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert result.text == '{"findings": []}'
+
+    def test_our_own_tool_is_not_re_sent_into_the_same_refusal(self) -> None:
+        """The route has just refused a forced tool call. Offering it ours would
+        be the identical shape at the identical ceiling — go to the floor."""
+        seen: list[str] = []
+
+        def side_effect(*args: Any, **kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                seen.append("rf")
+                raise litellm.BadRequestError(
+                    message="BedrockException - toolConfig.toolChoice: Extra inputs "
+                    "are not permitted",
+                    model=kwargs["model"],
+                    llm_provider="bedrock",
+                )
+            seen.append("tools" if "tools" in kwargs else "plain")
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            provider.complete(
+                [{"role": "user", "content": "hi"}], self.MODEL, response_format=ReviewResult
+            )
+
+        assert seen == ["rf", "plain"]
+
+    def test_a_callers_own_tools_are_never_blamed(self) -> None:
+        """With the caller's tools on the request a ``toolConfig`` refusal is
+        ambiguous — it may be about theirs. Guessing would silently disable
+        enforcement over someone else's bug, so the error surfaces as itself."""
+        caller_tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        side_effect = self._refuses_tools_with("toolConfig.tools: Extra inputs are not permitted")
+        with patch("litellm.completion", side_effect=side_effect):
+            provider = LiteLLMProvider()
+            with pytest.raises(litellm.BadRequestError):
+                provider.complete(
+                    [{"role": "user", "content": "hi"}],
+                    self.MODEL,
+                    response_format=ReviewResult,
+                    tools=caller_tools,
+                )
+
+
+class TestBedrockSchemaWhitelist:
+    """Bedrock's native structured-output validator takes the OpenAI *strict*
+    subset of JSON Schema and answers "Extra inputs are not permitted" for
+    anything outside it.
+
+    Removing the keywords one incident at a time does not converge: issue #531
+    was ``minimum``, and the very next keyword in the same class — ``default``,
+    which pydantic emits for every field with one — was still on the wire. The
+    schema is therefore pruned to the keywords the subset names, not stripped of
+    the ones a bug report happened to reach. Everything pruned is a constraint
+    the same pydantic model re-checks when the reply is parsed, so nothing is
+    enforced less by leaving it out."""
+
+    MODEL = "bedrock/us.anthropic.claude-opus-5"
+
+    def _sent_schema(self, response_format: Any) -> dict[str, Any]:
+        with patch(
+            "litellm.completion", return_value=_fake_response('{"findings": []}')
+        ) as mock_completion:
+            provider = LiteLLMProvider()
+            provider.complete(
+                [{"role": "user", "content": "hi"}], self.MODEL, response_format=response_format
+            )
+        sent: dict[str, Any] = mock_completion.call_args.kwargs["response_format"]
+        return sent
+
+    def test_default_is_pruned_like_the_numeric_bounds(self) -> None:
+        """``ReviewFinding.anchored`` and ``.broad`` both carry one, and every
+        field is in ``required`` anyway, so the model must supply them."""
+        sent = self._sent_schema(ReviewResult)
+
+        assert '"default"' not in json.dumps(sent)
+
+    @pytest.mark.parametrize(
+        "keyword",
+        ["$defs", "$ref", "additionalProperties", "anyOf", "enum", "items", "required"],
+    )
+    def test_the_structural_keywords_survive(self, keyword: str) -> None:
+        """Pruning must not reach the keywords that carry the shape — a schema
+        without its ``$defs`` or ``enum`` constrains nothing."""
+        sent = self._sent_schema(ReviewResult)
+
+        assert f'"{keyword}"' in json.dumps(sent)
+
+    def test_the_schema_still_describes_the_findings_envelope(self) -> None:
+        sent = self._sent_schema(ReviewResult)
+
+        schema = sent["json_schema"]["schema"]
+        assert schema["properties"]["findings"]["items"]["$ref"]
+        assert "path" in schema["$defs"]["ReviewFinding"]["properties"]
+        assert sent["json_schema"]["strict"] is True
+
+    def test_a_property_named_like_a_pruned_keyword_survives(self) -> None:
+        """The prune removes schema keywords, not fields. ``properties`` maps
+        NAMES to schemas, so a field called ``default`` is a field."""
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Thing",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "default": {"type": "string", "default": "x"},
+                        "minimum": {"type": "integer", "minimum": 0},
+                    },
+                },
+                "strict": True,
+            },
+        }
+        sent = self._sent_schema(response_format)
+
+        properties = sent["json_schema"]["schema"]["properties"]
+        assert properties["default"] == {"type": "string"}
+        assert properties["minimum"] == {"type": "integer"}
+        # The caller's dict is reused across the lens fan-out — never mutated.
+        assert response_format["json_schema"]["schema"]["properties"]["default"] == {
+            "type": "string",
+            "default": "x",
+        }
+
+    def test_enum_values_are_not_read_as_schemas(self) -> None:
+        """``enum`` holds VALUES. Descending into them would prune the keys off
+        an object a caller legitimately wants matched exactly."""
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Thing",
+                "schema": {
+                    "type": "object",
+                    "properties": {"mode": {"enum": [{"default": 1}, "off"]}},
+                },
+                "strict": True,
+            },
+        }
+        sent = self._sent_schema(response_format)
+
+        assert sent["json_schema"]["schema"]["properties"]["mode"]["enum"] == [
+            {"default": 1},
+            "off",
+        ]

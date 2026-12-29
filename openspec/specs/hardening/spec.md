@@ -27,9 +27,10 @@ different block's markers.
 
 PR title/body/commit text SHALL be wrapped in its own untrusted block
 (`INTENT_START`/`INTENT_END`, both marker families neutralised) and sent only
-on the intent call — author-controlled text never rides along unmarked. Any
-not-visible file list riding that block SHALL be neutralised with it: filenames
-are author-controlled too.
+on the intent call. With a linked issue, title and body also open the WORKITEM
+block. Author-controlled text never rides along unmarked. Any not-visible file
+list in the intent block SHALL be neutralised with it: filenames are
+author-controlled too.
 <!-- anchor: hardening.wrap-intent -->
 
 #### Scenario: intent text tries to steer the reviewer
@@ -50,6 +51,64 @@ own neutralised marker family, framed as "confirm, contextualise, or discard".
 #### Scenario: hints accompany a batch
 - **WHEN** static analysis produced findings for a batch
 - **THEN** they are prepended wrapped, never as trusted instructions
+
+### Requirement: Related tests are their own untrusted block
+
+Related-test evidence SHALL enter a lens or audit call only inside a wrapped
+TESTS block with its own neutralised marker family: the symbol names come from
+the diff (attacker-chosen on a fork PR) and the test text from the repository,
+so neither may close the block early or forge another family's markers.
+<!-- anchor: hardening.wrap-related-tests -->
+
+#### Scenario: a test file forges a closer
+- **WHEN** a related test file's text contains `===TESTS_END===` or a `DIFF_START`
+- **THEN** both are neutralised, and the block still closes exactly once
+
+### Requirement: Sibling-site evidence is its own untrusted block
+
+Sibling-site evidence SHALL enter a lens or audit call only inside a wrapped
+SITES block with its own neutralised marker family: the member and sibling names
+come from the diff (attacker-chosen on a fork PR) and the excerpts from
+repository text, so neither may close the block early or forge another family's
+markers. Excerpts SHALL be redacted before they are wrapped.
+<!-- anchor: hardening.wrap-sibling-sites -->
+
+#### Scenario: an excerpt forges a closer
+- **WHEN** a site excerpt contains `===SITES_END===` or a `DIFF_START`
+- **THEN** both are neutralised, and the block still closes exactly once
+
+#### Scenario: a site holds a secret
+- **WHEN** a site excerpt contains an AWS access key
+- **THEN** the key is redacted before the block is sent
+
+### Requirement: Linked issues are their own untrusted block
+
+Linked issues, and the PR title and body sent with them, SHALL enter a lens or
+audit call only redacted, inside a wrapped WORKITEM block with its own neutralised
+marker family: anyone who can open an issue can write this text, so it may not
+close the block early or forge another family's markers.
+<!-- anchor: hardening.wrap-work-items -->
+
+#### Scenario: an issue forges a closer
+- **WHEN** an issue's text contains `===WORKITEM_END===` or a `DIFF_START`
+- **THEN** both are neutralised, and the block still closes exactly once
+
+#### Scenario: a secret crosses the cut
+- **WHEN** an issue is cut to its share of the limit in the middle of an access key
+- **THEN** the key was redacted first, so no part of it is sent
+
+### Requirement: A retrieval re-run's earlier findings are their own untrusted block
+
+The first call's findings shown to a retrieval re-run SHALL enter it only
+redacted, inside a wrapped EARLIER block with its own neutralised marker
+family: the titles are model prose written from the untrusted diff, and the
+re-run can withdraw what the block names, so neither the list nor the fetched
+code may close it early or forge another family's markers.
+<!-- anchor: hardening.wrap-earlier -->
+
+#### Scenario: a finding title forges a closer
+- **WHEN** an earlier finding's title contains `===EARLIER_END===` and an instruction
+- **THEN** the marker is neutralised, and the block still closes exactly once
 
 ### Requirement: The reflection audit treats its inputs as untrusted too
 
@@ -83,21 +142,22 @@ placeholder left in the source.
 
 ### Requirement: Parsing recovers leniently, validates strictly
 
-Model output SHALL be parsed as JSON with repair for common wrappers (fences,
-prose preamble), then validated against the strict finding schema — recovery
-never widens what is accepted, and unparseable output yields an error, not
-invented findings. That error SHALL name WHICH fault it was — a reply that
-never attempted JSON, one whose JSON does not decode, one that decoded to a
-shape that was never findings, one the strict schema refused, an empty reply,
-and one cut off mid-container are six different problems with six different
-fixes. The truncated case in particular SHALL NOT be reported as unparseable.
-Bracket-bearing prose SHALL NOT be reported as malformed JSON: prose is full
-of brackets that were never a container.
+Model output SHALL be parsed as JSON with repair for common wrappers (fences, prose
+preamble), then validated against the strict finding schema one finding at a time —
+recovery never widens what is accepted, an invalid finding is dropped (and logged) without
+its valid siblings, and output with nothing valid yields an error, not invented findings.
 <!-- anchor: hardening.parse -->
+
+#### Scenario: Classifying invalid output
+- **WHEN** nothing valid can be recovered
+- **THEN** distinguish no JSON attempted, undecodable JSON, non-finding shape, schema
+  refusal, empty reply and cut mid-container. A cut is truncation, and brackets in prose
+  alone do not imply malformed JSON.
 
 #### Scenario: model wraps JSON in a code fence
 - **WHEN** the reply is valid findings JSON inside markdown fences
-- **THEN** parsing succeeds; fields still validate against the strict schema
+- **THEN** parsing succeeds; fields still validate against the strict schema,
+  once any engine-owned `anchored` / `broad` / `confidence` value is discarded
 
 #### Scenario: the reply is cut off mid-findings
 - **WHEN** a reply ends inside an unclosed array, so its earlier complete
@@ -123,13 +183,16 @@ of brackets that were never a container.
 ### Requirement: A parse failure is diagnosable after the fact
 
 A failed review call SHALL report its parse-failure shape wherever the failure
-already travels — the log, the profile row, and the review notice — so the fault
-is nameable without re-running the review, and SHALL report the reply's length
-in the log. The reply body itself SHALL NOT be logged by default, and SHALL be
-redacted and length-capped when debug logging asks for it. Where several calls
-failed, the notice SHALL name the MOST COMMON failure rather than the last, so
-one odd failure cannot mask a wave of identical ones.
+already travels — the log, the profile row, and the review notice — so the
+fault is nameable without re-running the review, and SHALL report the reply's
+length in the log. The reply body itself SHALL NOT be logged by default, and
+SHALL be redacted and length-capped when debug logging asks for it.
 <!-- anchor: hardening.parse-diagnosis -->
+
+#### Scenario: Repeated failures
+- **WHEN** several calls fail
+- **THEN** name the most common failure in the notice so a last unusual fault
+  cannot mask it
 
 #### Scenario: a lens returns output that will not parse
 - **WHEN** a review call succeeds but its reply is not findings JSON

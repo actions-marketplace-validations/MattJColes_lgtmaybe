@@ -1,0 +1,47 @@
+# ast-grep anchors for static-analysis-and-triage - see "Living specs" in AGENTS.md.
+
+engine.triage:
+  - rule:
+      kind: function_definition
+      has: { field: name, regex: '^triage_files$' }
+    files: [src/lgtmaybe/engine/**/*.py]
+  - rule:
+      kind: function_definition
+      has: { field: name, regex: '^always_escalate$' }
+    files: [src/lgtmaybe/engine/**/*.py]
+
+engine.static-analysis:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^run_static_analysis$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+engine.failed-scan:
+  rule:
+    kind: class_definition
+    has: { field: name, regex: '^ScanResults$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+engine.scrubbed-env:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^scrubbed_env$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+engine.scan-manifests:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^is_scannable_manifest$' }
+  files: [src/lgtmaybe/core/diff.py]
+
+engine.tool-findings:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^tool_review_findings$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+engine.contract-diff:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^run_contract_analysis$' }
+  files: [src/lgtmaybe/engine/**/*.py]

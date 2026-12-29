@@ -6,10 +6,12 @@ Provides a dynamic context-line calculator for the remaining budget.
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from operator import itemgetter
 
 from lgtmaybe.core.diffparse import HunkHeader, parse_hunk_header
@@ -32,8 +34,13 @@ _SCALE = 5_000
 # past the configured budget, which is the failure that collapses recall.
 _FALLBACK_CHARS_PER_TOKEN = 3
 
+# The most characters handed to the tokenizer at once. tiktoken panics on a
+# whitespace run near a million characters, and a PR can carry one on a single
+# line. A panic is not an ``Exception``, so no error handling would catch it.
+_ENCODE_PIECE_CHARS = 100_000
 
-def _load_tiktoken_counter() -> Callable[[str], int] | None:
+
+def load_tiktoken_counter() -> Callable[[str], int] | None:
     """A counter using ``cl100k_base``, for every model.
 
     Deliberately one encoding rather than "the model's own": litellm's tokenizer
@@ -43,11 +50,22 @@ def _load_tiktoken_counter() -> Callable[[str], int] | None:
     The budget is approximate for a non-OpenAI model either way; the file cap and
     the recursive walk are what keep an under-count from shipping an oversized
     batch.
+
+    Text longer than ``_ENCODE_PIECE_CHARS`` is counted piece by piece. A cut
+    can split a token, so that count is a close estimate rather than exact.
     """
     import tiktoken
 
     encoder = tiktoken.get_encoding("cl100k_base")
-    return lambda text: len(encoder.encode(text))
+
+    # A diff can spell a special token literally. encode() would reject the whole review.
+    def count(text: str) -> int:
+        return sum(
+            len(encoder.encode_ordinary(text[start : start + _ENCODE_PIECE_CHARS]))
+            for start in range(0, len(text), _ENCODE_PIECE_CHARS)
+        )
+
+    return count
 
 
 @lru_cache(maxsize=1)
@@ -58,7 +76,7 @@ def _counter_for() -> Callable[[str], int] | None:
     file — and, inside ``take_lines``, per line.
     """
     try:
-        return _load_tiktoken_counter()
+        return load_tiktoken_counter()
     except Exception as exc:  # noqa: BLE001 — counting must never fail a review
         # Loading cl100k_base fetches its BPE file on first use, so an
         # egress-restricted runner lands here. Said out loud, because silently
@@ -75,15 +93,41 @@ def _counter_for() -> Callable[[str], int] | None:
 def count_tokens(text: str) -> int:
     """Return the token count for *text*.
 
-    Memoized: the same text is counted repeatedly across a review — each
-    over-budget patch twice during recursive batching, the whole diff once per
+    Memoized: the same text is counted repeatedly across a review — a patch
+    during expansion and batching, the whole diff once per
     reflection deferral hop — and encoding is O(len) each time. Bounded so the
     cache can't retain an unbounded number of large diff strings.
+    """
+    return _count_line(text)
+
+
+def _count_line(text: str) -> int:
+    """``count_tokens`` without the memo, for callers counting line by line.
+
+    A line is cheap to encode and rarely repeats, but each one would take a
+    memo slot: one large hunk used to evict every whole-patch count the memo
+    exists to keep.
     """
     counter = _counter_for()
     if counter is not None:
         return counter(text)
     return max(1, len(text) // _FALLBACK_CHARS_PER_TOKEN)
+
+
+def _lines(text: str, *, keepends: bool = False) -> list[str]:
+    """*text* split into lines on ``\\n`` ALONE, exactly as ``core/diffparse`` does.
+
+    Never ``str.splitlines``: it also breaks on form feed, ``\\x1c``-``\\x1e``,
+    ``\\x85`` and U+2028/U+2029, so a ``^L`` page break (common in real source)
+    made one more line here than the parser that binds positions sees — every
+    line below it mislabelled, and ``x\\x0c@@ -1,1 +900,1 @@`` read as a forged
+    hunk header. A ``\\r`` stays on its line, as it does there.
+    """
+    lines = text.removesuffix("\n").split("\n")
+    if not keepends:
+        return lines
+    ends = text.endswith("\n")
+    return [f"{line}\n" if i < len(lines) - 1 or ends else line for i, line in enumerate(lines)]
 
 
 def take_lines(lines: Iterable[str], budget: int) -> list[str]:
@@ -97,7 +141,7 @@ def take_lines(lines: Iterable[str], budget: int) -> list[str]:
     kept: list[str] = []
     used = 0
     for line in lines:
-        used += count_tokens(line) + 1
+        used += _count_line(line) + 1
         if used > budget:
             break
         kept.append(line)
@@ -114,22 +158,16 @@ def split_patch_into_hunks(patch: str) -> list[str]:
     hunk headers (and therefore line numbers) are preserved, so a finding's
     line/side still binds to the real diff when comments are posted.
     """
-    lines = patch.splitlines(keepends=True)
-    first_hunk = next((i for i, ln in enumerate(lines) if ln.startswith("@@")), None)
-    if first_hunk is None:
+    # Only LF starts a new line. Search for the literal delimiter so a
+    # single huge line need not be copied or checked at every character.
+    starts = [match.start() + 1 for match in re.finditer("\n@@", patch)]
+    if patch.startswith("@@"):
+        starts.insert(0, 0)
+    if len(starts) < 2:
         return [patch]
-
-    header = lines[:first_hunk]
-    units: list[str] = []
-    current: list[str] = []
-    for line in lines[first_hunk:]:
-        if line.startswith("@@") and current:
-            units.append("".join(header + current))
-            current = []
-        current.append(line)
-    if current:
-        units.append("".join(header + current))
-    return units
+    header = patch[: starts[0]]
+    starts.append(len(patch))
+    return [header + patch[start:end] for start, end in pairwise(starts)]
 
 
 def split_hunk_by_budget(unit: str, max_tokens: int) -> list[str]:
@@ -147,7 +185,7 @@ def split_hunk_by_budget(unit: str, max_tokens: int) -> list[str]:
     the budget, is returned whole — there is nothing smaller to cut it into, and
     dropping it would be worse than sending it oversized.
     """
-    lines = unit.splitlines(keepends=True)
+    lines = _lines(unit, keepends=True)
     hunk_at = next((i for i, ln in enumerate(lines) if ln.startswith("@@")), None)
     if hunk_at is None:
         return [unit]
@@ -169,7 +207,7 @@ def split_hunk_by_budget(unit: str, max_tokens: int) -> list[str]:
         marker = line[:1]
         old_at.append(old_at[-1] + (0 if marker in ("+", "\\") else 1))
         new_at.append(new_at[-1] + (0 if marker in ("-", "\\") else 1))
-    costs = [count_tokens(line) for line in body]
+    costs = [_count_line(line) for line in body]
 
     def render(start: int, end: int) -> str:
         return (
@@ -203,6 +241,24 @@ def split_hunk_by_budget(unit: str, max_tokens: int) -> list[str]:
     return slices if len(slices) > 1 else [unit]
 
 
+def _sized_patches(
+    files: list[tuple[str, str]], max_tokens: int, recursive: bool
+) -> Iterator[tuple[str, str, int]]:
+    """Carry each count into packing before later hunks can evict it from the cache."""
+    for path, patch in files:
+        size = count_tokens(patch)
+        if not recursive or size < max_tokens:
+            yield path, patch, size
+            continue
+        for hunk in split_patch_into_hunks(patch):
+            size = count_tokens(hunk)
+            if size < max_tokens:
+                yield path, hunk, size
+            else:
+                for piece in split_hunk_by_budget(hunk, max_tokens):
+                    yield path, piece, count_tokens(piece)
+
+
 def batch_files(
     files: list[tuple[str, str]],
     max_tokens: int,
@@ -222,32 +278,11 @@ def batch_files(
     Returns:
         A list of batches; each batch is a list of (path, patch) pairs.
     """
-    # RLM walk: decompose any over-budget file into per-hunk units up front, so a
-    # large file becomes several small calls that each fit instead of one
-    # oversized call. Files within budget pass through whole (context preserved).
-    if recursive:
-        units: list[tuple[str, str]] = []
-        for path, patch in files:
-            if count_tokens(patch) < max_tokens:
-                units.append((path, patch))
-                continue
-            # Cut at hunk boundaries first (the natural seams), then cut inside
-            # any hunk that is still too big on its own — otherwise a one-hunk
-            # file, which is what every new file looks like, escapes the budget.
-            for hunk in split_patch_into_hunks(patch):
-                if count_tokens(hunk) >= max_tokens:
-                    units.extend((path, piece) for piece in split_hunk_by_budget(hunk, max_tokens))
-                else:
-                    units.append((path, hunk))
-        files = units
-
     batches: list[list[tuple[str, str]]] = []
     current_batch: list[tuple[str, str]] = []
     current_tokens = 0
 
-    for path, patch in files:
-        file_tokens = count_tokens(patch)
-
+    for path, patch, file_tokens in _sized_patches(files, max_tokens, recursive):
         # If a single file exceeds the budget on its own, give it its own batch.
         if file_tokens >= max_tokens:
             if current_batch:
@@ -373,7 +408,7 @@ def expand_hunks(
         return patch
     n_after = max(0, after)
 
-    content_lines = file_content.splitlines()
+    content_lines = _lines(file_content)
     preamble, hunks = _parse_hunks(patch)
     if not hunks:
         return patch
@@ -409,7 +444,7 @@ def _parse_hunks(patch: str) -> tuple[list[str], list[_Hunk]]:
     """Split *patch* into its leading file-header lines and its hunks."""
     preamble: list[str] = []
     hunks: list[_Hunk] = []
-    for line in patch.splitlines():
+    for line in _lines(patch):
         header = parse_hunk_header(line)
         if header is not None:
             hunks.append(_Hunk(header, []))

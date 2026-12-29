@@ -6,6 +6,7 @@ import json
 import threading
 
 import httpx
+import pytest
 import respx
 from pytest import MonkeyPatch
 
@@ -14,6 +15,7 @@ from lgtmaybe.core.findings import finding_fingerprint, finding_identity
 from lgtmaybe.core.models import ReviewFinding, Severity
 from lgtmaybe.github import RestGitHubGateway, rest_gateway
 from lgtmaybe.github.rest_gateway import _RESOLVE_WORKERS
+from tests.fakes import submission
 
 REPO = "owner/repo"
 PR_NUMBER = 42
@@ -78,7 +80,7 @@ def test_post_review_creates_review_with_marker_and_batched_comments() -> None:
 
     client = httpx.Client()
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=client)
-    gw.post_review(FINDINGS, "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "Summary text", diff=SAMPLE_DIFF))
 
     assert len(created_bodies) == 1
     review_body = created_bodies[0]
@@ -106,9 +108,8 @@ def test_initial_review_salvages_a_comment_rejected_by_github() -> None:
         return_value=httpx.Response(422, json={"message": "line is not in the diff"})
     )
     gateway = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gateway.mark_reviewed("def")
 
-    gateway.post_review(FINDINGS, "Summary text", diff=SAMPLE_DIFF)
+    gateway.post_review(submission(FINDINGS, "Summary text", diff=SAMPLE_DIFF, completed_sha="def"))
 
     assert reviews.call_count == 2
     retry = json.loads(reviews.calls[1].request.content)
@@ -121,7 +122,13 @@ def test_initial_review_salvages_a_comment_rejected_by_github() -> None:
 def test_post_review_updates_existing_review_on_second_call() -> None:
     """Second post_review call updates the existing review rather than creating another."""
     existing_review_id = 99
-    existing_reviews = [{"id": existing_review_id, "body": f"Old summary {MARKER}"}]
+    existing_reviews = [
+        {
+            "id": existing_review_id,
+            "body": f"Old summary {MARKER}",
+            "user": {"login": "github-actions[bot]"},
+        }
+    ]
     respx.route(method="GET", url=REVIEWS_URL).mock(
         return_value=httpx.Response(200, json=existing_reviews)
     )
@@ -154,7 +161,7 @@ def test_post_review_updates_existing_review_on_second_call() -> None:
 
     client = httpx.Client()
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=client)
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF))
 
     # Must have updated, not created
     assert len(create_calls) == 0, "Should not POST a new review when one already exists"
@@ -169,7 +176,13 @@ def test_post_review_finds_existing_review_past_first_page() -> None:
     updated in place rather than duplicated."""
     existing_review_id = 99
     page1 = [{"id": i, "body": f"human review {i}"} for i in range(30)]
-    page2 = [{"id": existing_review_id, "body": f"Old summary {MARKER}"}]
+    page2 = [
+        {
+            "id": existing_review_id,
+            "body": f"Old summary {MARKER}",
+            "user": {"login": "github-actions[bot]"},
+        }
+    ]
     page2_url = f"{REVIEWS_URL}?page=2"
 
     # One route serves both pages in order: a respx URL pattern without a query
@@ -207,7 +220,7 @@ def test_post_review_finds_existing_review_past_first_page() -> None:
     )
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF))
 
     assert len(create_calls) == 0, "must not duplicate a review that exists on a later page"
     assert len(updated_bodies) == 1
@@ -261,7 +274,7 @@ def test_post_review_skips_findings_outside_diff() -> None:
 
     client = httpx.Client()
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=client)
-    gw.post_review(out_of_diff_findings, "Summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(out_of_diff_findings, "Summary", diff=SAMPLE_DIFF))
 
     assert len(created_bodies) == 1
     assert created_bodies[0].get("comments", []) == []
@@ -298,7 +311,7 @@ def test_post_review_drops_finding_on_expanded_context_line() -> None:
     respx.route(method="POST", url=REVIEWS_URL).mock(side_effect=capture_create)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(findings, "Summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(findings, "Summary", diff=SAMPLE_DIFF))
 
     assert created_bodies[0].get("comments", []) == []
 
@@ -336,7 +349,7 @@ def test_post_review_suggestion_cannot_break_out_of_code_fence() -> None:
     respx.route(method="POST", url=REVIEWS_URL).mock(side_effect=capture_create)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(malicious, "Summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(malicious, "Summary", diff=SAMPLE_DIFF))
 
     comment_body = created_bodies[0]["comments"][0]["body"]
     # Exactly our two fences (the ```suggestion opener and its closer) — the
@@ -375,7 +388,7 @@ def test_post_review_defangs_fences_in_title_and_body() -> None:
     respx.route(method="POST", url=REVIEWS_URL).mock(side_effect=capture_create)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(malicious, "Summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(malicious, "Summary", diff=SAMPLE_DIFF))
 
     comment_body = created_bodies[0]["comments"][0]["body"]
     # No suggestion here, so no fence at all should survive — every ``` is defanged.
@@ -417,7 +430,7 @@ def test_broad_finding_rendered_collapsed_not_inline() -> None:
     ]
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(findings, "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission(findings, "Summary text", diff=SAMPLE_DIFF))
 
     body = created_bodies[0]
     comments = body.get("comments", [])
@@ -452,7 +465,7 @@ def test_post_review_uses_provider_scoped_marker() -> None:
         client=httpx.Client(),
         marker_key="openai/gpt-4.1-mini",
     )
-    gw.post_review(FINDINGS, "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "Summary text", diff=SAMPLE_DIFF))
 
     assert "<!-- lgtmaybe:openai/gpt-4.1-mini -->" in str(created_bodies[0].get("body", ""))
 
@@ -461,7 +474,13 @@ def test_post_review_uses_provider_scoped_marker() -> None:
 def test_post_review_with_distinct_marker_keys_coexist() -> None:
     """A review from another provider/model is left intact; a gateway with a
     different marker_key creates its own review instead of overwriting it."""
-    other = [{"id": 7, "body": "Anthropic summary <!-- lgtmaybe:anthropic/claude-haiku-4-5 -->"}]
+    other = [
+        {
+            "id": 7,
+            "body": "Anthropic summary <!-- lgtmaybe:anthropic/claude-haiku-4-5 -->",
+            "user": {"login": "github-actions[bot]"},
+        }
+    ]
     respx.route(method="GET", url=REVIEWS_URL).mock(return_value=httpx.Response(200, json=other))
 
     create_bodies: list[dict[object, object]] = []
@@ -485,7 +504,7 @@ def test_post_review_with_distinct_marker_keys_coexist() -> None:
         client=httpx.Client(),
         marker_key="openai/gpt-4.1-mini",
     )
-    gw.post_review(FINDINGS, "OpenAI summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "OpenAI summary", diff=SAMPLE_DIFF))
 
     assert len(put_calls) == 0, "must not overwrite another provider's review"
     assert len(create_bodies) == 1
@@ -503,7 +522,14 @@ def _mark_existing_review() -> None:
     re-run's individual inline posting now makes (#443): the posted-comments
     listing (dedupe), the comment POST, and the lazy PR-head fetch that anchors
     a run with no completion watermark."""
-    existing = [{"id": 99, "body": f"Old summary {MARKER}"}]
+    existing = [
+        {
+            "id": 99,
+            "body": f"Old summary {MARKER}",
+            "commit_id": "deadbee",
+            "user": {"login": "github-actions[bot]"},
+        }
+    ]
     respx.route(method="GET", url=REVIEWS_URL).mock(return_value=httpx.Response(200, json=existing))
     respx.route(method="PUT", url=f"{REVIEWS_URL}/99").mock(
         return_value=httpx.Response(200, json={"id": 99})
@@ -573,7 +599,7 @@ def _thread(
         "id": tid,
         "isResolved": resolved,
         "isOutdated": outdated,
-        "comments": {"nodes": [{"body": body, "databaseId": comment_id}]},
+        "comments": {"nodes": [{"body": body, "databaseId": comment_id, "viewerDidAuthor": True}]},
     }
 
 
@@ -591,7 +617,7 @@ def test_post_review_embeds_finding_fingerprint() -> None:
     respx.route(method="POST", url=REVIEWS_URL).mock(side_effect=capture_create)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "Summary text", diff=SAMPLE_DIFF))
 
     fp = finding_fingerprint("src/app.py", "Import order")
     body = created_bodies[0]["comments"][0]["body"]
@@ -611,7 +637,7 @@ def test_resolve_fixed_resolves_outdated_disappeared_thread() -> None:
     respx.route(method="PATCH").mock(return_value=httpx.Response(200, json={}))
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == ["THREAD1"]
     assert len(graphql.replies) == 1
@@ -640,7 +666,7 @@ def test_resolve_fixed_rewrites_fingerprint_to_resolved_marker() -> None:
     )
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == ["THREAD1"]
     assert len(patched) == 1
@@ -662,7 +688,7 @@ def test_resolve_fixed_marker_rewrite_failure_never_fails_review() -> None:
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
     # Must not raise, and resolution is never attempted without retired markers.
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
     assert graphql.unresolved == []
@@ -678,7 +704,7 @@ def test_resolve_fixed_skips_still_present_finding() -> None:
     respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
     assert graphql.replies == []
@@ -694,7 +720,7 @@ def test_resolve_fixed_skips_non_outdated_thread() -> None:
     respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
 
@@ -708,7 +734,7 @@ def test_resolve_fixed_skips_already_resolved_thread() -> None:
     respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
 
@@ -727,7 +753,7 @@ def test_resolve_fixed_ignores_non_lgtmaybe_threads() -> None:
     respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
 
@@ -743,7 +769,7 @@ def test_resolve_fixed_disabled_makes_no_graphql_call() -> None:
     gw = RestGitHubGateway(
         repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client(), resolve_fixed=False
     )
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF))
 
     assert graphql.queried is False
     assert graphql.resolved == []
@@ -761,9 +787,36 @@ def test_resolve_fixed_skipped_on_first_review() -> None:
     respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "Summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "Summary", diff=SAMPLE_DIFF))
 
     assert graphql.queried is False
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("findings", "summary", "diff"),
+    [
+        pytest.param([], "⚠️ lgtmaybe review failed: boom", None, id="failure-notice"),
+        pytest.param(FINDINGS, "partial summary", SAMPLE_DIFF, id="incomplete-run"),
+    ],
+)
+def test_resolve_fixed_skipped_without_watermark(
+    findings: list[ReviewFinding], summary: str, diff: str | None
+) -> None:
+    """A run with no completion watermark (a failure notice, whose submission
+    names no completed head, or a partial run after a lens failure, SIGTERM or
+    max_review_seconds) has reviewed nothing: an absent finding is not
+    evidence of a fix, so threads stay open (#747)."""
+    _mark_existing_review()
+    gone_fp = finding_fingerprint("src/old.py", "Removed bug")
+    graphql = _GraphQL([_thread(gone_fp, outdated=True, tid="THREAD1")])
+    respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
+
+    gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
+    gw.post_review(submission(findings, summary, diff=diff))
+
+    assert graphql.queried is False
+    assert graphql.resolved == []
 
 
 @respx.mock
@@ -774,7 +827,7 @@ def test_resolve_fixed_swallows_graphql_error() -> None:
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
     # Must not raise.
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
 
 @respx.mock
@@ -813,7 +866,7 @@ def test_unanchored_finding_demoted_to_body_not_inline() -> None:
 
     client = httpx.Client()
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=client)
-    gw.post_review(findings, "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission(findings, "Summary text", diff=SAMPLE_DIFF))
 
     body = created_bodies[0]
     comments = body.get("comments", [])
@@ -862,7 +915,11 @@ def test_post_describe_comment_creates_with_marker() -> None:
 def test_post_describe_comment_updates_existing_in_place() -> None:
     existing = [
         {"id": 7, "body": "unrelated comment"},
-        {"id": 9, "body": f"old description\n\n{DESCRIBE_MARKER}"},
+        {
+            "id": 9,
+            "body": f"old description\n\n{DESCRIBE_MARKER}",
+            "user": {"login": "github-actions[bot]"},
+        },
     ]
     respx.route(method="GET", url__startswith=COMMENTS_URL).mock(
         return_value=httpx.Response(200, json=existing)
@@ -941,7 +998,11 @@ def test_post_diagram_comment_creates_with_marker() -> None:
 def test_post_diagram_comment_updates_existing_in_place() -> None:
     existing = [
         {"id": 7, "body": f"old description\n\n{DESCRIBE_MARKER}"},
-        {"id": 9, "body": f"old diagram\n\n{DIAGRAM_MARKER}"},
+        {
+            "id": 9,
+            "body": f"old diagram\n\n{DIAGRAM_MARKER}",
+            "user": {"login": "github-actions[bot]"},
+        },
     ]
     respx.route(method="GET", url__startswith=COMMENTS_URL).mock(
         return_value=httpx.Response(200, json=existing)
@@ -989,6 +1050,26 @@ def test_post_diagram_comment_scoped_by_marker_key() -> None:
     assert "<!-- lgtmaybe-diagram:ollama/llama3 -->" in str(captured["body"])
 
 
+@respx.mock
+def test_list_conversation_comments_reads_every_page_with_authors() -> None:
+    """The existing-overview scan reads the whole PR conversation, author first."""
+    page_two = f"{COMMENTS_URL}?per_page=100&page=2"
+    respx.route(method="GET", url=f"{COMMENTS_URL}?per_page=100").mock(
+        return_value=httpx.Response(
+            200,
+            json=[{"id": 1, "body": "first", "user": {"login": "alice"}}],
+            headers={"Link": f'<{page_two}>; rel="next"'},
+        )
+    )
+    respx.route(method="GET", url=page_two).mock(
+        return_value=httpx.Response(200, json=[{"id": 2, "body": None, "user": None}])
+    )
+
+    gateway = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN)
+
+    assert gateway.list_conversation_comments() == [("alice", "first"), ("", "")]
+
+
 # ---------------------------------------------------------------------------
 # PR labels: reconcile the managed set, best-effort
 # ---------------------------------------------------------------------------
@@ -1028,6 +1109,39 @@ def test_apply_pr_labels_reconciles_managed_labels_only() -> None:
 
 
 @respx.mock
+def test_apply_pr_labels_replaces_a_stale_risk_level() -> None:
+    """The risk/ family holds one level: a new verdict replaces the old one, and
+    a run that reports none (risk off, or unavailable) removes the stale claim."""
+    current = [{"name": "risk/medium"}, {"name": "bug"}]
+    respx.route(method="GET", url__startswith=LABELS_URL).mock(
+        return_value=httpx.Response(200, json=current)
+    )
+    deleted: list[str] = []
+
+    def capture_delete(request: httpx.Request) -> httpx.Response:
+        deleted.append(request.url.raw_path.decode().rsplit("/", 1)[-1])
+        return httpx.Response(200, json=[])
+
+    respx.route(method="DELETE", url__startswith=LABELS_URL).mock(side_effect=capture_delete)
+    added: dict[str, object] = {}
+
+    def capture_post(request: httpx.Request) -> httpx.Response:
+        added.update(json.loads(request.content))
+        return httpx.Response(200, json=[])
+
+    respx.route(method="POST", url=LABELS_URL).mock(side_effect=capture_post)
+    gateway = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN)
+
+    gateway.apply_pr_labels(["review-effort/1", "risk/high"])
+    assert deleted == ["risk%2Fmedium"]
+    assert added == {"labels": ["review-effort/1", "risk/high"]}
+
+    deleted.clear()
+    gateway.apply_pr_labels(["review-effort/1"])
+    assert deleted == ["risk%2Fmedium"]
+
+
+@respx.mock
 def test_apply_pr_labels_swallows_api_failures() -> None:
     respx.route(method="GET", url__startswith=LABELS_URL).mock(return_value=httpx.Response(500))
 
@@ -1056,7 +1170,7 @@ def test_post_review_empty_findings_skips_diff_fetch() -> None:
     )
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([], "review failed: provider quota exceeded")  # diff omitted
+    gw.post_review(submission([], "review failed: provider quota exceeded"))  # diff omitted
 
     assert pr_fetches == [], "empty-findings post_review must not fetch the PR diff/context"
 
@@ -1083,7 +1197,7 @@ def test_post_review_diff_none_fetches_bare_diff_only() -> None:
     respx.route(method="GET", url__startswith=PR_URL).mock(side_effect=capture_other)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "Summary")  # diff omitted
+    gw.post_review(submission(FINDINGS, "Summary"))  # diff omitted
 
     assert diff_route.called
     assert other_fetches == [], "diff=None must fetch the bare diff, not the whole PR context"
@@ -1107,6 +1221,7 @@ def test_reviews_list_fetched_once_per_run() -> None:
                 {
                     "id": existing_review_id,
                     "body": f"Old summary {MARKER}\n<!-- lgtmaybe-reviewed:def5678 -->",
+                    "user": {"login": "github-actions[bot]"},
                 }
             ],
         )
@@ -1127,7 +1242,7 @@ def test_reviews_list_fetched_once_per_run() -> None:
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
     assert gw.last_reviewed_sha() == "def5678"
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF))
 
     assert len(reviews_calls) == 1, "the unchanged reviews list must not be re-paginated"
     assert reviews_calls[0].url.params["per_page"] == "100"
@@ -1164,7 +1279,7 @@ def test_resolve_fixed_threads_are_resolved_concurrently() -> None:
     respx.route(method="PATCH").mock(return_value=httpx.Response(200, json={}))
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert sorted(graphql.resolved) == [f"THREAD{i}" for i in range(4)]
     first_end = next(i for i, e in enumerate(events) if e == "end")
@@ -1192,7 +1307,7 @@ def test_one_failing_thread_does_not_block_the_others() -> None:
     respx.route(method="PATCH").mock(return_value=httpx.Response(200, json={}))
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert sorted(graphql.resolved) == ["THREAD0", "THREAD2"]
 
@@ -1232,7 +1347,7 @@ def test_failed_resolve_posts_no_reply() -> None:
     )
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.replies == [], "replied on a thread that was never resolved"
     assert graphql.resolved == []
@@ -1249,7 +1364,7 @@ def test_missing_comment_id_never_attempts_resolution() -> None:
     respx.route(method="POST", url=GRAPHQL_URL).mock(side_effect=graphql)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
     assert graphql.replies == []
@@ -1272,7 +1387,7 @@ def test_failed_resolve_and_marker_restore_never_fail_the_review() -> None:
     respx.route(method="PATCH").mock(side_effect=lambda request: next(patches))
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == []
     assert graphql.replies == []
@@ -1307,7 +1422,7 @@ def test_reply_failure_still_rewrites_the_fingerprint_marker() -> None:
     respx.route(method="PATCH").mock(side_effect=capture_patch)
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert graphql.resolved == ["THREAD1"]
     assert patched, "resolved thread kept its active fingerprint marker"
@@ -1365,7 +1480,7 @@ def test_forbidden_resolve_is_attempted_once_per_run() -> None:
     respx.route(method="PATCH").mock(return_value=httpx.Response(200, json={}))
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     # Deterministic: the barrier forces the whole first wave through the check,
     # so this is exactly the worst case — and threads beyond it are still skipped.
@@ -1377,7 +1492,10 @@ def test_forbidden_resolve_is_attempted_once_per_run() -> None:
 
 
 def _open_thread(body: str, *, resolved: bool = False) -> dict:
-    return {"isResolved": resolved, "comments": {"nodes": [{"body": body}]}}
+    return {
+        "isResolved": resolved,
+        "comments": {"nodes": [{"body": body, "viewerDidAuthor": True}]},
+    }
 
 
 def _count_threads_page(nodes: list[dict]) -> httpx.Response:
@@ -1548,7 +1666,7 @@ def test_inline_comment_title_carries_lens_and_confidence() -> None:
     created = _capture_created_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([_badged()], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([_badged()], "Summary text", diff=SAMPLE_DIFF))
 
     body = str(created[0]["comments"][0]["body"])  # type: ignore[index]
     assert body.startswith("**[MEDIUM · security · 80%] Import order**")
@@ -1561,7 +1679,7 @@ def test_inline_comment_badge_omits_confidence_when_unscored() -> None:
     created = _capture_created_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([_badged(confidence=None)], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([_badged(confidence=None)], "Summary text", diff=SAMPLE_DIFF))
 
     body = str(created[0]["comments"][0]["body"])  # type: ignore[index]
     assert body.startswith("**[MEDIUM · security] Import order**")
@@ -1575,7 +1693,7 @@ def test_inline_comment_badge_renders_a_zero_score() -> None:
     created = _capture_created_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([_badged(confidence=0)], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([_badged(confidence=0)], "Summary text", diff=SAMPLE_DIFF))
 
     body = str(created[0]["comments"][0]["body"])  # type: ignore[index]
     assert body.startswith("**[MEDIUM · security · 0%] Import order**")
@@ -1587,7 +1705,7 @@ def test_inline_comment_has_no_badge_without_a_category() -> None:
     created = _capture_created_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review(FINDINGS, "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission(FINDINGS, "Summary text", diff=SAMPLE_DIFF))
 
     fp = finding_fingerprint("src/app.py", "Import order")
     identity = finding_identity(FINDINGS[0])
@@ -1605,7 +1723,7 @@ def test_demoted_finding_carries_the_badge() -> None:
     created = _capture_created_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([_badged(anchored=False)], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([_badged(anchored=False)], "Summary text", diff=SAMPLE_DIFF))
 
     rendered = str(created[0].get("body", ""))
     assert "### Additional findings" in rendered
@@ -1618,7 +1736,7 @@ def test_broad_finding_carries_the_badge() -> None:
     created = _capture_created_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([_badged(broad=True)], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([_badged(broad=True)], "Summary text", diff=SAMPLE_DIFF))
 
     rendered = str(created[0].get("body", ""))
     assert "Broader observations" in rendered
@@ -1634,11 +1752,11 @@ def test_badge_leaves_the_hidden_markers_byte_identical() -> None:
 
     scored, unscored = _badged(), _badged(confidence=None)
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.post_review([scored], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([scored], "Summary text", diff=SAMPLE_DIFF))
     scored_body = str(created[0]["comments"][0]["body"])  # type: ignore[index]
 
     created.clear()
-    gw.post_review([unscored], "Summary text", diff=SAMPLE_DIFF)
+    gw.post_review(submission([unscored], "Summary text", diff=SAMPLE_DIFF))
     unscored_body = str(created[0]["comments"][0]["body"])  # type: ignore[index]
 
     assert "· security · 80%" in scored_body
@@ -1682,7 +1800,316 @@ def test_pre_badge_comment_still_dedupes_against_a_badged_finding() -> None:
     _mark_existing_review()
 
     gw = RestGitHubGateway(repo=REPO, pr_number=PR_NUMBER, token=TOKEN, client=httpx.Client())
-    gw.mark_reviewed("deadbee")
-    gw.post_review([finding], "New summary", diff=SAMPLE_DIFF)
+    gw.post_review(submission([finding], "New summary", diff=SAMPLE_DIFF, completed_sha="deadbee"))
 
     assert posted == [], "a pre-badge comment must still suppress its re-post"
+
+
+@respx.mock
+@pytest.mark.parametrize("native_commit", ["a" * 40, None])
+def test_completed_new_head_preserves_old_native_review(native_commit: str | None) -> None:
+    old = {
+        "id": 99,
+        "body": f"Old summary {MARKER}",
+        "commit_id": native_commit,
+        "user": {"login": "github-actions[bot]"},
+    }
+    respx.get(REVIEWS_URL).mock(return_value=httpx.Response(200, json=[old]))
+    created = respx.post(REVIEWS_URL).mock(return_value=httpx.Response(201, json={"id": 100}))
+    updated = respx.put(f"{REVIEWS_URL}/99").mock(return_value=httpx.Response(200))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    gateway.post_review(submission([], "Clean summary", completed_sha="b" * 40))
+
+    payload = json.loads(created.calls[0].request.content)
+    assert payload == {
+        "body": f"Clean summary\n\n{MARKER}\n<!-- lgtmaybe-reviewed:{'b' * 40} -->",
+        "event": "COMMENT",
+        "comments": [],
+        "commit_id": "b" * 40,
+    }
+    assert not updated.called
+    assert old["body"] == f"Old summary {MARKER}"
+
+
+@respx.mock
+def test_completed_same_native_head_updates_without_duplicate() -> None:
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": MARKER,
+                    "commit_id": "b" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    update = respx.put(f"{REVIEWS_URL}/99").mock(return_value=httpx.Response(200))
+    create = respx.post(REVIEWS_URL).mock(return_value=httpx.Response(201, json={"id": 100}))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    gateway.post_review(submission([], "Clean summary", completed_sha="b" * 40))
+
+    assert update.called
+    assert not create.called
+
+
+@respx.mock
+def test_latest_provider_summary_across_pages_drives_completion_and_updates() -> None:
+    respx.get(REVIEWS_URL + "?per_page=100").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": f"{MARKER}\n<!-- lgtmaybe-reviewed:{'a' * 40} -->",
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ],
+            headers={"Link": f'<{REVIEWS_URL}?per_page=100&page=2>; rel="next"'},
+        )
+    )
+    respx.get(REVIEWS_URL + "?per_page=100&page=2").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 102,
+                    "body": "<!-- lgtmaybe:other/model -->",
+                    "commit_id": "wrong",
+                    "user": {"login": "github-actions[bot]"},
+                },
+                {
+                    "id": 101,
+                    "body": f"{MARKER}\n<!-- lgtmaybe-reviewed:{'b' * 40} -->",
+                    "commit_id": "b" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    update = respx.put(f"{REVIEWS_URL}/101").mock(return_value=httpx.Response(200))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+    assert gateway.last_completed_sha(diagram_required=False) == "b" * 40
+
+    gateway.post_review(submission([], "Latest summary", completed_sha="b" * 40))
+
+    assert update.called
+
+
+@respx.mock
+def test_initial_completed_review_binds_actual_commit_despite_a_newer_pr_head() -> None:
+    respx.get(REVIEWS_URL).mock(return_value=httpx.Response(200, json=[]))
+    create = respx.post(REVIEWS_URL).mock(return_value=httpx.Response(201, json={"id": 100}))
+    # No lookup of a newer PR head is permitted: only the actually reviewed commit binds it.
+    newer_head = respx.get(PR_URL).mock(
+        return_value=httpx.Response(200, json={"head": {"sha": "c" * 40}})
+    )
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    gateway.post_review(submission([], "Clean summary", completed_sha="b" * 40))
+
+    assert json.loads(create.calls[0].request.content)["commit_id"] == "b" * 40
+
+    assert not newer_head.called
+
+
+@respx.mock
+def test_new_native_summary_preserves_one_for_one_inline_dedupe() -> None:
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": MARKER,
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    fp = finding_fingerprint(FINDINGS[0].path, FINDINGS[0].title)
+    respx.get(REVIEW_COMMENTS_URL + "?per_page=100").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "body": f"<!-- lgtmaybe-finding:{fp} -->",
+                    "user": {"login": "github-actions[bot]"},
+                },
+                # Someone else's copy of the id is not one of our comments.
+                {"body": f"<!-- lgtmaybe-finding:{fp} -->", "user": {"login": "pr-author"}},
+            ],
+        )
+    )
+    inline = respx.post(REVIEW_COMMENTS_URL).mock(
+        return_value=httpx.Response(201, json={"id": 200})
+    )
+    summary = respx.post(REVIEWS_URL).mock(return_value=httpx.Response(201, json={"id": 100}))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    gateway.post_review(
+        submission(
+            [FINDINGS[0], FINDINGS[0]], "Two occurrences", diff=SAMPLE_DIFF, completed_sha="new"
+        )
+    )
+
+    payload = json.loads(summary.calls[0].request.content)
+    assert len(payload["comments"]) == 1, "one occurrence was already posted by us"
+    assert not inline.called, "the new occurrence rides the summary review"
+    assert payload["commit_id"] == "new"
+
+
+@respx.mock
+def test_new_head_findings_post_in_the_one_review_not_one_call_each() -> None:
+    """A fresh native review can carry inline comments; only the update endpoint
+    cannot. One content-creating call per finding hits GitHub's secondary rate
+    limit (and notifies once per finding) on exactly the PRs with many findings."""
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": MARKER,
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    respx.get(REVIEW_COMMENTS_URL + "?per_page=100").mock(return_value=httpx.Response(200, json=[]))
+    inline = respx.post(REVIEW_COMMENTS_URL).mock(return_value=httpx.Response(201, json={}))
+    summary = respx.post(REVIEWS_URL).mock(return_value=httpx.Response(201, json={"id": 100}))
+    findings = [
+        FINDINGS[0].model_copy(update={"title": f"finding {i}", "line": line})
+        for i, line in enumerate((2, 5, 6) * 20)
+    ]
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    gateway.post_review(submission(findings, "60 findings", diff=SAMPLE_DIFF, completed_sha="new"))
+
+    assert not inline.called
+    assert summary.call_count == 1
+    assert len(json.loads(summary.calls[0].request.content)["comments"]) == 60
+
+
+@respx.mock
+def test_inline_failure_never_publishes_complete_new_native_summary() -> None:
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": MARKER,
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    respx.get(REVIEW_COMMENTS_URL + "?per_page=100").mock(return_value=httpx.Response(200, json=[]))
+    inline = respx.post(REVIEW_COMMENTS_URL).mock(return_value=httpx.Response(201, json={}))
+    # The comments ride the summary review itself, so a failed post creates both
+    # or neither: there is no state where completion published without them.
+    respx.post(REVIEWS_URL).mock(return_value=httpx.Response(500))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        gateway.post_review(
+            submission(FINDINGS, "Complete summary", diff=SAMPLE_DIFF, completed_sha="new")
+        )
+
+    assert not inline.called
+    assert gateway.last_completed_sha(diagram_required=False) is None
+
+
+@respx.mock
+def test_summary_creation_failure_is_fatal_and_keeps_old_completion() -> None:
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": f"{MARKER}\n<!-- lgtmaybe-reviewed:{'a' * 40} -->",
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    respx.post(REVIEWS_URL).mock(return_value=httpx.Response(500))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        gateway.post_review(submission([], "Complete summary", completed_sha="new"))
+
+    assert gateway.last_completed_sha(diagram_required=False) == "a" * 40
+
+
+@respx.mock
+def test_incomplete_new_head_does_not_create_a_complete_native_summary() -> None:
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": f"{MARKER}\n<!-- lgtmaybe-reviewed:{'a' * 40} -->",
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    update = respx.put(f"{REVIEWS_URL}/99").mock(return_value=httpx.Response(200))
+    create = respx.post(REVIEWS_URL).mock(return_value=httpx.Response(201, json={"id": 100}))
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+    respx.get(PR_URL).mock(return_value=httpx.Response(200, json=_pr_detail()))
+
+    gateway.post_review(submission([], "<!-- lgtmaybe-incomplete -->"))
+
+    assert "lgtmaybe-reviewed:" not in json.loads(update.calls[0].request.content)["body"]
+    assert not create.called
+
+
+@respx.mock
+def test_rejected_new_head_inline_finding_remains_in_fresh_native_summary() -> None:
+    respx.get(REVIEWS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 99,
+                    "body": MARKER,
+                    "commit_id": "a" * 40,
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+        )
+    )
+    respx.get(REVIEW_COMMENTS_URL + "?per_page=100").mock(return_value=httpx.Response(200, json=[]))
+    respx.post(REVIEW_COMMENTS_URL).mock(return_value=httpx.Response(422))
+    # The batched review is refused as a whole; the per-comment fallback then
+    # isolates the bad position, exactly as on the first post.
+    summary = respx.post(REVIEWS_URL).mock(
+        side_effect=[httpx.Response(422), httpx.Response(201, json={"id": 100})]
+    )
+    gateway = RestGitHubGateway(REPO, PR_NUMBER, TOKEN, resolve_fixed=False)
+
+    gateway.post_review(
+        submission(FINDINGS, "Complete summary", diff=SAMPLE_DIFF, completed_sha="b" * 40)
+    )
+
+    assert len(json.loads(summary.calls[0].request.content)["comments"]) == 1
+    payload = json.loads(summary.calls[1].request.content)
+    assert payload["commit_id"] == "b" * 40
+    assert "Import order" in payload["body"]
+    assert payload["comments"] == []

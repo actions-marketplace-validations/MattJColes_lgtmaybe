@@ -23,19 +23,34 @@ a model.
 
 ### Requirement: Review gateway port
 
-`ReviewGateway` SHALL expose change-request context retrieval and review posting
-as the only code-host seam, for every forge. Implementations fetch the diff via
-API only — change-request code is never checked out or executed (fork safety
-under `pull_request_target`). Richer behaviour an adapter may not have — file
-reads, incremental re-review, thread resolution, labels, checks, feedback — is
-declared by a separate optional `Supports*` capability protocol, and a caller
-SHALL degrade gracefully when a gateway does not offer one.
+`ReviewGateway` SHALL expose change-request context retrieval and review
+posting as the only code-host seam, for every forge. Implementations fetch the
+diff via API only — change-request code is never checked out or executed (fork
+safety under `pull_request_target`).
 <!-- anchor: core.gateway-port -->
+
+#### Scenario: Optional forge behavior
+- **WHEN** a caller needs file reads, incremental re-review, thread
+  resolution, labels, checks or feedback
+- **THEN** check the separate optional `Supports*` protocol and degrade
+  gracefully if absent
+
+#### Scenario: Stateless posting
+- **WHEN** a caller invokes `post_review`
+- **THEN** pass one frozen `ReviewSubmission` with findings, summary, diff,
+  completed head, diff fingerprint, incremental scope and validated-fixed
+  allowlist. Gateways require no setter calls and keep no per-review state
+  between posts.
 
 #### Scenario: review round-trip through the port
 - **WHEN** a review runs against a PR
 - **THEN** context arrives via `get_pr_context()` and results leave via
-  `post_review(findings, summary)` — no other GitHub access from the engine
+  `post_review(submission)` — no other GitHub access from the engine
+
+#### Scenario: a notice completes nothing
+- **WHEN** a failure or skip notice posts through `post_review`
+- **THEN** its submission names no completed head, so it stamps no watermark
+  and resolves no thread, whatever an earlier post on that gateway carried
 
 ### Requirement: Engine port
 
@@ -72,12 +87,17 @@ are rejected — prose is never parsed.
 filters, caps, toggles like `learn_feedback`); `Severity` SHALL order `info <
 low < medium < high < critical` so floors like `min_severity` and `fail_on`
 compare with `>=`. `fail_on` is an optional `Severity` (default `None` = off)
-driving the merge-gate Check Run. Every model slot a review can name — the
-reviewer, the triage skim, the reflection auditor and the fallback — SHALL be
-configurable here, because which model does what is a property of the review and
-not of one invocation of it. Removed fields such as `answer_replies` SHALL be
-rejected by strict configuration validation rather than accepted as no-ops.
+driving the merge-gate Check Run.
 <!-- anchor: core.config -->
+
+#### Scenario: Model routing
+- **WHEN** a review selects reviewer, triage skim, reflection auditor or
+  fallback models
+- **THEN** all four slots are configurable in `ReviewConfig`
+
+#### Scenario: Removed options
+- **WHEN** config contains a removed field such as `answer_replies`
+- **THEN** strict validation rejects it
 
 #### Scenario: severity floor filters findings
 - **WHEN** `min_severity` is `medium`
@@ -101,24 +121,47 @@ rejected by strict configuration validation rather than accepted as no-ops.
 - **THEN** config validation fails, rather than the route rejecting every lens
   call mid-review
 
-### Requirement: Nine built-in lenses, provider-aware preset fan-out
+### Requirement: Grouped configuration still accepts every flat key
 
-`ReviewCategory` SHALL enumerate the nine built-in lenses. `ReviewPreset` SHALL
-shape their fan-out: `fast` covers the seven code-focused lenses in four calls
-when more than one worker is available and three combined calls for a
-single-worker configuration; `full` runs one call per selected built-in
-category.
+`ReviewConfig` SHALL accept each grouped setting (`batching`, `limits`,
+`request`) as its flat top-level key or nested under its group, so config
+files, store keys, CLI flags and Action inputs keep working. A key given both
+ways SHALL be rejected by name, and unknown keys at either level. A defaulted
+field SHALL stay out of its group's `model_fields_set` when a sibling is set.
+`model_copy` SHALL refuse a flat grouped key, as it skips validation.
+<!-- anchor: core.config-groups -->
+
+#### Scenario: an existing flat config loads
+- **WHEN** `.lgtmaybe.yml` sets `max_input_tokens`, `max_review_seconds` and
+  `timeout` at the top level
+- **THEN** they load into `batching`, `limits` and `request`
+
+#### Scenario: a key is set flat and nested
+- **WHEN** configuration sets `max_files` and `batching.max_files`
+- **THEN** validation fails, naming the key and its group
+
+### Requirement: Built-in lenses and preset fan-out
+
+`ReviewCategory` SHALL enumerate the built-in lenses: ten everyday categories
+(security, correctness, deprecation, tests, documentation, performance,
+complexity, intent, ponytail, architecture) plus `spec`. `ReviewPreset` SHALL
+shape their fan-out: `fast` covers the everyday categories in five calls on
+every provider; `full` runs one call per selected built-in category.
 <!-- anchor: core.lenses -->
 
-#### Scenario: parallel-capable default
-- **WHEN** a fast review has effective concurrency greater than one
-- **THEN** correctness is split into two concurrent tasks without creating a
-  new public review category
+#### Scenario: fast default
+- **WHEN** a review runs the `fast` preset with the default categories
+- **THEN** it makes five calls (security, correctness, code health, artefacts,
+  architecture) whatever the worker count
 
-#### Scenario: serial default
-- **WHEN** a fast review has effective concurrency of one
-- **THEN** correctness remains one combined task
-
-#### Scenario: full preset restores artefact checks
+#### Scenario: full preset
 - **WHEN** a review runs with `preset: full`
-- **THEN** tests and documentation run alongside every other built-in lens
+- **THEN** each selected built-in category runs as its own call
+
+#### Scenario: config still lists the removed architecture lens
+- **WHEN** a configuration written for 2.x lists `architecture` under `categories`
+- **THEN** the config loads and the architecture lens runs again, with no warning
+
+#### Scenario: a custom lens reuses the architecture id
+- **WHEN** configuration defines a custom lens with id `architecture`
+- **THEN** validation fails, naming the collision with the built-in category

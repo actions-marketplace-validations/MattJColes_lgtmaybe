@@ -1,4 +1,4 @@
-# Dogfood: lgtmaybe reviews its own PRs via OpenRouter (google/gemini-3.7-flash).
+# Dogfood: lgtmaybe reviews its own PRs via OpenRouter (deepseek/deepseek-v4.1-flash-1214).
 # Runs the in-repo action (./) so changes to action.yml are exercised too.
 # Add an OPENROUTER_API_KEY repo secret.
 #
@@ -9,12 +9,16 @@
 # Reviews run automatically on PRs from trusted authors (owner / member /
 # collaborator), and on demand via slash commands (/review, /improve, /ask,
 # /describe, /diagram) — a maintainer can opt an external PR in by commenting
-# /review on it. gemini-3.7-flash is cheap enough to run per-PR; on a
+# /review on it. DeepSeek V4.1 Flash is cheap enough to run per-PR; on a
 # `synchronize` push the review is incremental (only the new commits).
 name: lgtmaybe
 
 on:
   pull_request_target:
+    # `edited` catches a retarget: when the PR below a stacked PR merges, the
+    # one above moves onto its base, with the same head and a new diff. Other
+    # edits (title, description) are filtered out below and start no job.
+    types: [opened, synchronize, reopened, edited]
   issue_comment:
     types: [created]
 
@@ -45,6 +49,7 @@ jobs:
     # would silently disable a command that used to work.
     if: >-
       (github.event_name == 'pull_request_target' &&
+       (github.event.action != 'edited' || github.event.changes.base) &&
        contains(fromJson('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)) ||
       (github.event.issue.pull_request &&
        contains(fromJson('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
@@ -73,10 +78,10 @@ jobs:
     # CLI's SIGINT/SIGTERM wind-down posts what it has as the backstop.
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7 # base repo only — for action.yml + .lgtmaybe.yml config
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 - base repo only — for action.yml + .lgtmaybe.yml config
       # Dogfood the code in this repo, not the last release. `uses: ./` only ever
       # ran action.yml from the checkout — the container itself came from the
-      # floating `ghcr.io/mattjcoles/lgtmaybe:v1` tag, so every review ran the
+      # floating major image tag (then `v1`), so every review ran the
       # previously published image. That gap is how a fix could sit on main for
       # days while the reviews it was meant to change kept running the old code
       # (and how a review's timeout could contradict the action.yml right next to
@@ -92,29 +97,31 @@ jobs:
         with:
           image: lgtmaybe:dogfood
           provider: openrouter
-          # google/gemini-3.7-flash (released 2026-08-13) is Google's Flash-class
-          # workhorse for coding and agentic work: cheap enough to run on every
-          # PR — which is what a per-PR dogfood needs; a pricier model exhausts
-          # the key's monthly limit, and OpenRouter then rejects each call with
-          # a 402 — with a 1M-token context no dogfood diff comes near. Routed
-          # through OpenRouter so the existing OPENROUTER_API_KEY keeps working:
-          # lgtmaybe has no native gemini provider, and vertex would mean
-          # standing up WIF for a dogfood.
+          # deepseek/deepseek-v4.1-flash-1214, since 2026-12-15 (was the 1017
+          # snapshot, and z-ai/glm-5.3-flash before that). Cheap enough to run on
+          # every PR, which is what a per-PR dogfood needs: a pricier model exhausts the key's monthly
+          # limit, and OpenRouter then rejects each call with a 402. It is the
+          # pinned 1214 snapshot, the exact id docs/how-to/choose-a-review-model.md
+          # scores (62.0% breadth, 85.3% long horizon, 90.6% recall on larger
+          # diffs), so the reviews here come from a measured model, and a
+          # floating alias cannot move the model under the dogfood unannounced.
           # The id is OpenRouter's exact catalogue form. A guessed variant is
           # what OpenRouter rejected on #319 — `{"message": "... is not a valid
           # model ID","code": 400}` on every lens, so the review posted a
           # failure instead of a review.
-          model: "google/gemini-3.7-flash"
-          # Gemini 3 models are tuned for their default temperature of 1.0:
-          # Google's Gemini 3 developer guide warns that lowering it risks
-          # looping and degraded reasoning, and its migration advice is to
-          # remove explicit low-temperature settings outright. lgtmaybe
-          # defaults to 0.0 for reproducible reviews, so this override is
-          # load-bearing — do not delete it for determinism's sake.
-          # `reasoning_effort: medium` (.lgtmaybe.yml) maps onto this model's
-          # thinking levels, where MEDIUM is also the model default (3.7 Flash
-          # rejects MINIMAL with a validation error).
-          temperature: "1.0"
+          model: "deepseek/deepseek-v4.1-flash-1214"
+          # GLM 5.3 Flash, the previous dogfood model, is the last rung only: a
+          # healthy call never reaches it, and a truncated one gets a split, a
+          # lower effort and reasoning off on DeepSeek first. A different model
+          # family fails differently, so a lens DeepSeek keeps losing gets a
+          # real second try.
+          fallback_model: "z-ai/glm-5.3-flash"
+          # No `temperature` override: the 1.0 that sat here was Gemini 3's
+          # documented requirement (its guide warns lower values loop), not
+          # ours. lgtmaybe's 0.0 default is back for reproducible reviews.
+          # `reasoning_effort: none` (.lgtmaybe.yml) turns DeepSeek's thinking
+          # off: at `medium` and `low` it spent the whole output ceiling
+          # thinking. The note there has the measurements.
           # The default 100k input budget hands one call more diff than its
           # output budget can answer for: the response is cut off mid-JSON and
           # the lens is lost (three of four on #309). Smaller batches keep each
@@ -124,8 +131,8 @@ jobs:
           # .lgtmaybe.yml), NOT the model's — an earlier revision of this
           # comment said the model "tops out at 16k", which sent the reader to
           # a knob they cannot move. The 16k is ours, against models that ran
-          # to 65,536 when a lens went away (gemini-3.7-flash's output window
-          # is also 65,536). Reasoning models spend that same budget on thought
+          # to 65,536 when a lens went away. Reasoning models spend that same
+          # budget on thought
           # before writing a finding; `--profile` reports the split
           # (`think_tok`). Two models in a row truncated lenses at that cap on
           # bigger batches, so the smaller batches stay until re-measured on

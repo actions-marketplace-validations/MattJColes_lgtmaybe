@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
-from lgtmaybe.core.diffparse import HunkHeader, parse_hunk_header
+import pytest
+import tiktoken
+
+from lgtmaybe.core.diffparse import HunkHeader, parse_hunk_header, walk_diff
 from lgtmaybe.engine import compress
 from lgtmaybe.engine.compress import (
     _counter_for,
@@ -21,6 +26,27 @@ from lgtmaybe.engine.compress import (
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+_REAL_LOADER = compress.load_tiktoken_counter
+
+
+@contextmanager
+def _fallback_counter(monkeypatch, loader: Callable[[], object]) -> Iterator[None]:
+    """Make the token counter resolve through *loader*, then put the real one back.
+
+    Both memos are cleared on the way in, so *loader* is actually consulted,
+    and on the way out, so the fallback never leaks into a later test.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(compress, "load_tiktoken_counter", loader)
+        compress._counter_for.cache_clear()
+        compress.count_tokens.cache_clear()
+        try:
+            yield
+        finally:
+            compress._counter_for.cache_clear()
+            compress.count_tokens.cache_clear()
+
 
 _SMALL_DIFF = "@@ -1,3 +1,4 @@\n context\n+added line\n context\n"
 _FILE_BLOCK = "diff --git a/{name} b/{name}\n{diff}"
@@ -55,6 +81,11 @@ def _make_diff(n_files: int, lines_per_file: int = 5) -> list[tuple[str, str]]:
 
 def test_count_tokens_returns_int() -> None:
     assert isinstance(count_tokens("hello world"), int)
+
+
+def test_count_tokens_treats_literal_markers_as_ordinary_text() -> None:
+    for name in ("endoftext", "fim_prefix"):
+        assert count_tokens(f"<|{name}|>") > 1
 
 
 def test_count_tokens_scales_with_length() -> None:
@@ -151,7 +182,17 @@ def test_split_patch_into_hunks_yields_one_unit_per_hunk() -> None:
 
 def test_split_patch_into_hunks_single_hunk_is_unchanged() -> None:
     patch = "diff --git a/f.py b/f.py\n@@ -1,1 +1,2 @@\n a\n+b\n"
-    assert split_patch_into_hunks(patch) == [patch]
+    (unit,) = split_patch_into_hunks(patch)
+    assert unit is patch  # A new file is one hunk. Avoid copying the entire file.
+
+
+def test_split_patch_preserves_crlf_and_missing_final_newline() -> None:
+    header = "diff --git a/f.py b/f.py\r\n"
+    first = "@@ -1 +1 @@\r\n-a\r\n+b\r\n"
+    second = "@@ -9 +9 @@\n-c\n+d"
+
+    assert split_patch_into_hunks(header + first + second) == [header + first, header + second]
+    assert split_patch_into_hunks(first + second) == [first, second]
 
 
 def test_split_patch_into_hunks_no_hunk_returns_whole() -> None:
@@ -184,6 +225,17 @@ def test_recursive_splits_oversize_file_into_hunk_batches() -> None:
         combined = "\n".join(p for _, p in batch)
         assert count_tokens(combined) <= budget
     assert all(path == "big.py" for batch in walked for path, _ in batch)
+
+
+def test_recursive_batching_counts_each_hunk_once_even_when_the_cache_fills() -> None:
+    patch = _multi_hunk_file("big.py", n_hunks=300, lines_per_hunk=2)
+    hunks = split_patch_into_hunks(patch)
+    count_tokens.cache_clear()
+
+    batches = batch_files([("big.py", patch)], max_tokens=500, recursive=True)
+
+    assert [unit for batch in batches for _, unit in batch] == hunks
+    assert count_tokens.cache_info().misses == 1 + len(hunks)  # Whole patch, then its hunks.
 
 
 def test_recursive_leaves_within_budget_file_whole() -> None:
@@ -745,14 +797,36 @@ class TestTokenCountingIsVisible:
 
         assert "import litellm" not in inspect.getsource(compress)
 
-    def test_the_character_fallback_says_so_instead_of_failing_silently(self, monkeypatch) -> None:
-        compress._counter_for.cache_clear()
-        compress.count_tokens.cache_clear()
-        monkeypatch.setattr(
-            compress, "_load_tiktoken_counter", lambda: (_ for _ in ()).throw(OSError("403"))
-        )
+    def test_a_fallback_counter_does_not_outlive_its_test(self, monkeypatch) -> None:
+        """The fallback tests cache the character estimate in two memos. Left
+        there, every later test in the run counts with ``len // 4`` instead of
+        cl100k, so a token threshold elsewhere passes or fails by test order."""
+        with _fallback_counter(monkeypatch, lambda: None):
+            compress.count_tokens("some diff text")
+            assert compress._counter_for() is None, "the fallback really was memoised"
 
-        messages = self._warnings_while(lambda: compress.count_tokens("some diff text"))
+        assert compress.load_tiktoken_counter is _REAL_LOADER
+
+        # The next resolution must reach the loader again, not the memoised
+        # fallback: a spy loader answers only if nothing stale is cached.
+        def spy(text: str) -> int:
+            return 7
+
+        monkeypatch.setattr(compress, "load_tiktoken_counter", lambda: spy)
+        try:
+            assert compress._counter_for() is spy
+            assert compress.count_tokens("some diff text") == 7
+        finally:
+            # The spy is memoised now; clear it so this test leaks nothing either.
+            compress._counter_for.cache_clear()
+            compress.count_tokens.cache_clear()
+
+    def test_the_character_fallback_says_so_instead_of_failing_silently(self, monkeypatch) -> None:
+        def refused() -> None:
+            raise OSError("403")
+
+        with _fallback_counter(monkeypatch, refused):
+            messages = self._warnings_while(lambda: compress.count_tokens("some diff text"))
 
         assert any("character estimate" in message for message in messages), (
             "a degraded token count must be visible — every batching decision rests on it"
@@ -761,11 +835,103 @@ class TestTokenCountingIsVisible:
     def test_the_character_fallback_does_not_under_count_code(self, monkeypatch) -> None:
         """Under-counting is the dangerous direction: it produces batches larger
         than the configured budget, which is what collapsed recall."""
-        compress._counter_for.cache_clear()
-        compress.count_tokens.cache_clear()
-        monkeypatch.setattr(compress, "_load_tiktoken_counter", lambda: None)
         code = 'def handler(request):\n    return {"ok": True, "id": request.id}\n' * 20
 
-        estimate = compress.count_tokens(code)
+        with _fallback_counter(monkeypatch, lambda: None):
+            estimate = compress.count_tokens(code)
 
         assert estimate >= len(code) / 4, "a 4-chars-per-token estimate under-counts code"
+
+
+class TestLinesEndAtNewlineOnly:
+    """compress splits on ``\\n`` alone, exactly as ``core/diffparse`` does.
+
+    ``str.splitlines`` also breaks on form feed, ``\\x1c``-``\\x1e``, ``\\x85``
+    and the Unicode line/paragraph separators. A form feed is ordinary in real
+    source (GNU and CPython files carry ``^L`` page breaks), and each one made
+    compress count one more line than the authoritative parser — every context
+    line below it mislabelled, or a forged hunk header parsed out of one line.
+    """
+
+    def test_a_form_feed_in_the_head_text_does_not_shift_the_context(self) -> None:
+        content_lines = [f"line{i}" for i in range(1, 11)]
+        content_lines[2] = "\x0c"
+        patch = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -8,1 +8,1 @@\n-old8\n+new8\n"
+
+        out = expand_hunks(patch, "\n".join(content_lines) + "\n", 3, 1)
+
+        context = [(new, text) for _, kind, _, new, text in walk_diff(out) if kind == " "]
+        assert context == [(5, "line5"), (6, "line6"), (7, "line7"), (9, "line9")]
+
+    def test_an_added_form_feed_line_stays_one_added_line(self) -> None:
+        patch = "diff --git a/g.py b/g.py\n--- a/g.py\n+++ b/g.py\n@@ -1,0 +1,3 @@\n+a\n+\x0c\n+b\n"
+
+        out = expand_hunks(patch, "a\n\x0c\nb\n", 3, 1)
+
+        walked = [(kind, new, text) for _, kind, _, new, text in walk_diff(out)]
+        assert walked == [("+", 1, "a"), ("+", 2, "\x0c"), ("+", 3, "b")]
+
+    def test_a_separator_cannot_forge_a_hunk_header(self) -> None:
+        forged = "+x = 1\x0c@@ -1,1 +900,1 @@\n"
+        patch = f"diff --git a/h.py b/h.py\n--- a/h.py\n+++ b/h.py\n@@ -1,0 +1,2 @@\n{forged}+y\n"
+
+        assert split_patch_into_hunks(patch) == [patch]
+        for piece in split_hunk_by_budget(patch, 1):
+            assert {new for _, _, _, new, _ in walk_diff(piece)} <= {1, 2}
+        out = expand_hunks(patch, "x = 1\x0c@@ -1,1 +900,1 @@\ny\n", 3, 1)
+        assert [new for _, _, _, new, _ in walk_diff(out)] == [1, 2]
+
+    def test_a_crlf_file_keeps_its_carriage_returns_like_the_parser(self) -> None:
+        """``core/diffparse`` keeps a ``\\r`` on its line, so the padded patch must
+        too: added and context lines read the same text the real diff binds to."""
+        content = "a\r\nb\r\nC\r\nd\r\n"
+        patch = (
+            "diff --git a/w.txt b/w.txt\n--- a/w.txt\n+++ b/w.txt\n@@ -3,1 +3,1 @@\n-c\r\n+C\r\n"
+        )
+
+        out = expand_hunks(patch, content, 3, 1)
+
+        new_side = [(new, text) for _, kind, _, new, text in walk_diff(out) if kind != "-"]
+        assert new_side == [(1, "a\r"), (2, "b\r"), (3, "C\r"), (4, "d\r")]
+
+
+def test_per_line_counting_does_not_evict_whole_text_counts() -> None:
+    """A whole patch is counted, split line by line, then counted again. The
+    line counts must not push the patch out of the memo: each line would take a
+    slot, so one large hunk used to flush every whole-text count."""
+    patch = "whole patch text " * 50
+    count_tokens.cache_clear()
+    count_tokens(patch)
+
+    take_lines([f"line {n}" for n in range(1000)], budget=10**9)
+    count_tokens(patch)
+
+    assert count_tokens.cache_info().hits == 1
+
+
+class TestLongRunsAreCountedInPieces:
+    """tiktoken panics on a whitespace run of about a million characters.
+
+    The panic is not an ``Exception``, so it escapes the handler that posts
+    "review failed".
+    """
+
+    @pytest.mark.parametrize("space", [" ", "\t"], ids=["spaces", "tabs"])
+    def test_a_very_long_whitespace_run_is_counted(self, space: str) -> None:
+        text = "+" + space * 1_000_000 + "x\n"
+
+        # Far fewer tokens than characters, but never a token-free run.
+        assert 1_000 < count_tokens(text) < len(text) // 4
+
+    def test_a_short_text_is_counted_as_one_piece(self) -> None:
+        encoder = tiktoken.get_encoding("cl100k_base")
+        text = ("def handler(request):\n    return request.id\n" * 3_000)[:100_000]
+
+        assert count_tokens(text) == len(encoder.encode_ordinary(text))
+
+    def test_a_long_text_is_counted_whole(self) -> None:
+        """No piece is dropped or counted twice; a cut can only shift a few tokens."""
+        encoder = tiktoken.get_encoding("cl100k_base")
+        text = "def handler(request):\n    return request.id\n" * 10_000
+
+        assert abs(count_tokens(text) - len(encoder.encode_ordinary(text))) <= 10

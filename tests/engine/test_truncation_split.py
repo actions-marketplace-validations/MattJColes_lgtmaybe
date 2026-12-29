@@ -22,22 +22,26 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from lgtmaybe.core.models import (
+    DirectoryRule,
     PRContext,
     Provider,
     ProviderResult,
     ReviewCategory,
     ReviewConfig,
+    Severity,
 )
 from lgtmaybe.core.ports import Message, ProviderTruncated
 from lgtmaybe.engine import LLMReviewEngine, clear_interrupt, request_interrupt
 from lgtmaybe.engine.engine import ReviewIncompleteError
+from lgtmaybe.providers.factory import build_provider
 from lgtmaybe.providers.litellm_provider import _EFFORT_FLOOR, LiteLLMProvider
-from tests.fakes import FakeProvider
+from tests.fakes import FakeProvider, RecoveringFakeProvider
 
 _TWO_FILE_DIFF = """diff --git a/one.py b/one.py
 --- a/one.py
@@ -258,7 +262,18 @@ def test_an_unsplittable_batch_reports_the_ceiling_with_its_salvage() -> None:
     assert "`max_tokens`" in summary
 
 
-def test_parser_detected_truncation_does_not_claim_a_split() -> None:
+def test_an_unsplittable_parser_detected_truncation_reports_with_its_salvage() -> None:
+    """Nothing smaller to try, so it reports — and does not assert a ceiling.
+
+    The single-hunk twin of the split tests below. Two things it pins:
+
+    - it terminates rather than looping, keeping what the model completed;
+    - it does NOT claim a `max_tokens` hit. The adapter's error says that because
+      it has proof; here the route called the call finished and the body merely
+      stops, so naming a ceiling sends the reader to raise a number that may not
+      be the one they hit. The old wording asserted it anyway, and printed
+      `output_tokens` as though it were that ceiling.
+    """
     provider = FakeProvider(
         result=ProviderResult(
             text=_cut_off_json("one.py", "first_change = os.getcwd()", "cwd is never validated"),
@@ -267,12 +282,14 @@ def test_parser_detected_truncation_does_not_claim_a_split() -> None:
         )
     )
 
-    _findings, summary = LLMReviewEngine(provider).review(
+    findings, summary = LLMReviewEngine(provider).review(
         _ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg()
     )
 
-    assert "no automatic split was attempted" in summary
-    assert "re-reviewed in smaller pieces automatically" not in summary
+    assert [f.title for f in findings] == ["cwd is never validated"]
+    assert "results may be incomplete" in summary
+    assert "stopped mid-answer" in summary
+    assert "`max_tokens` ceiling" not in summary
 
 
 class _TruncatesOnReasoning(FakeProvider):
@@ -460,11 +477,95 @@ def test_a_piece_that_fails_is_still_reported() -> None:
 
 
 # ---------------------------------------------------------------------------
+# A flaked piece must keep its retry even when a fallback model is configured
+# ---------------------------------------------------------------------------
+
+_FALLBACK = "the-fallback"
+
+
+class _SplitsThenPieceBFlakes(RecoveringFakeProvider):
+    """Truncates the whole batch, answers piece a, 429s piece b exactly once.
+
+    The shape of issue #759: the split WORKED — the payload shrank and one piece
+    answered — and the failure that remains is a transient provider blip on the
+    other piece. A fallback model is on offer, and what it does when asked is
+    the fake's parameter, so both halves of the bug are reachable: the fallback
+    truncating (its error replaced the piece reason) and the fallback flaking
+    (the rescue re-ran the oversized whole batch).
+    """
+
+    def __init__(self, fallback_truncates: bool) -> None:
+        super().__init__()
+        self.diffs: list[str] = []
+        self.fallback_model = _FALLBACK
+        self._fallback_truncates = fallback_truncates
+        self._piece_b_flaked = False
+
+    def escalate_model(self) -> str | None:
+        return self.fallback_model
+
+    def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+        diff = "\n".join(str(m.get("content", "")) for m in messages)
+        self.diffs.append(diff)
+        if opts.get("model_override") == _FALLBACK:
+            if self._fallback_truncates:
+                raise ProviderTruncated(_CEILING, text="")
+            raise RuntimeError("rate_limited")
+        if _shows(diff, "one.py", "two.py"):
+            raise ProviderTruncated(_CEILING, text="")
+        if _shows(diff, "two.py") and not self._piece_b_flaked:
+            self._piece_b_flaked = True
+            raise RuntimeError("rate_limited")
+        path = "one.py" if _shows(diff, "one.py") else "two.py"
+        anchor = "first_change = os.getcwd()" if path == "one.py" else "second_change = sys.maxsize"
+        return ProviderResult(text=_finding_json(path, anchor), input_tokens=5, output_tokens=5)
+
+
+def test_a_flaked_piece_keeps_its_retry_when_the_fallback_truncates_too() -> None:
+    """The split answered; only a piece flaked — the fallback must not buy the batch.
+
+    Escalating here re-sends the request the split already recovered from, and a
+    fallback that truncates as well reports ITS failure in place of the piece
+    reason, so the rescue wave never re-runs the piece: one file reviewed, a
+    failed-call notice, and the transient blip that caused it all unretried.
+    """
+    provider = _SplitsThenPieceBFlakes(fallback_truncates=True)
+    findings, summary = LLMReviewEngine(provider).review(
+        _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg()
+    )
+
+    assert sorted(f.path for f in findings) == ["one.py", "two.py"]  # the piece was retried
+    assert "results may be incomplete" not in summary
+    assert sum(_shows(d, "one.py", "two.py") for d in provider.diffs) == 1  # never re-sent whole
+
+
+def test_a_flaked_piece_keeps_its_retry_when_the_fallback_flakes_too() -> None:
+    """A fallback that 429s must not turn the rescue onto the whole batch.
+
+    The escalation's error is retryable, so with the piece reason replaced by it
+    the rescue re-ran the call it has — the oversized whole batch, which
+    truncates and splits again: whole, a, b, whole, a, b, the exact replay
+    `_PiecesReason` exists to stop.
+    """
+    provider = _SplitsThenPieceBFlakes(fallback_truncates=False)
+    findings, summary = LLMReviewEngine(provider).review(
+        _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg()
+    )
+
+    assert sorted(f.path for f in findings) == ["one.py", "two.py"]
+    assert "results may be incomplete" not in summary
+    # The whole batch once, then a, then b's flaked try and its retry — and
+    # that is every call: no escalation, no replay of the batch.
+    assert len(provider.diffs) == 4
+    assert sum(_shows(d, "one.py", "two.py") for d in provider.diffs) == 1
+
+
+# ---------------------------------------------------------------------------
 # The reasoning-bound sibling of the split: one step down, then stop.
 # ---------------------------------------------------------------------------
 
 
-class _TruncatesUntilEffortDrops(FakeProvider):
+class _TruncatesUntilEffortDrops(RecoveringFakeProvider):
     """Spends the whole ceiling thinking until asked to think less.
 
     The provider's own shape: it holds the configured effort and hands back the
@@ -540,15 +641,18 @@ def test_a_model_reasoning_at_its_own_default_still_gets_the_retry() -> None:
     class _UnconfiguredReasoner(_TruncatesUntilEffortDrops):
         # An OpenRouter route with nothing configured — the shape all three
         # models arrived in, and the one where the effort rides nested.
-        model = "openrouter/z-ai/glm-4.7-flash"
-        default_opts: dict[str, Any] = {}
-        lower_reasoning_effort = LiteLLMProvider.lower_reasoning_effort
+        def __init__(self) -> None:
+            super().__init__(effort=None, answers_at=_EFFORT_FLOOR)
+            self._adapter = LiteLLMProvider(model="openrouter/z-ai/glm-4.7-flash")
+
+        def lower_reasoning_effort(self) -> dict[str, Any] | None:
+            return self._adapter.lower_reasoning_effort()
 
         def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
             nested = opts.get("extra_body", {}).get("reasoning", {})
             return super().complete(messages, model, reasoning_effort=nested.get("effort"))
 
-    provider = _UnconfiguredReasoner(effort=None, answers_at=_EFFORT_FLOOR)
+    provider = _UnconfiguredReasoner()
 
     findings, summary = LLMReviewEngine(provider).review(
         _ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg()
@@ -560,7 +664,10 @@ def test_a_model_reasoning_at_its_own_default_still_gets_the_retry() -> None:
 
 
 def test_a_second_reasoning_bound_truncation_reports_and_stops() -> None:
-    """One attempt, not a cascade — the same posture as the split's one level."""
+    """One graded attempt, not a walk down the ladder — the same posture as the
+    split's one level. This provider offers no off switch (its
+    `disable_reasoning` answers None), so the second cut is the end of the
+    road for it."""
     provider = _TruncatesUntilEffortDrops(answers_at=_TruncatesUntilEffortDrops._NEVER)
 
     with pytest.raises(ReviewIncompleteError) as exc_info:
@@ -568,6 +675,206 @@ def test_a_second_reasoning_bound_truncation_reports_and_stops() -> None:
 
     assert provider.efforts == ["medium", "low"]  # and no third
     assert "reasoning_effort" in str(exc_info.value)
+
+
+class _TruncatesUntilReasoningIsOff(_TruncatesUntilEffortDrops):
+    """A model whose thinking is a switch, not a dial.
+
+    The shape GLM 5.3 (flash and standard) showed through OpenRouter on a
+    60k-token batch: `low` spent the whole 12,288 ceiling thinking, the
+    step-down to `minimal` spent the whole ceiling identically (10 of 11
+    retries), and the fallback model did the same. Graded levels do not move
+    it; only switching thought off does.
+    """
+
+    def disable_reasoning(self) -> dict[str, Any] | None:
+        if self._effort == "none":
+            return None
+        return {"reasoning_effort": "none"}
+
+
+def test_a_step_down_that_exhausts_again_is_retried_once_with_reasoning_off() -> None:
+    """The rung the ladder stopped one short of.
+
+    Measured over three rounds on one large PR (~60k-token batches, GLM 5.3
+    through OpenRouter): every reasoning-bound cut on the big batch was followed by a
+    `minimal` retry that cut identically, then a fallback-model call ten times
+    the price that cut identically too. The lens was lost each time, and the
+    lever that would have moved a binary-thinking model — off — was never
+    pulled. So a step-down that is itself reasoning-bound takes exactly one
+    more step, to off, before the model is changed.
+    """
+    provider = _TruncatesUntilReasoningIsOff(answers_at="none")
+
+    findings, summary = LLMReviewEngine(provider).review(
+        _ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg()
+    )
+
+    assert provider.efforts == ["medium", "low", "none"]  # one graded step, then off
+    assert [f.title for f in findings] == ["unchecked value in one.py"]
+    # Named as its own fact: findings from a run without thinking are not the
+    # same claim as findings from a lower setting.
+    assert "switched off" in summary
+
+
+def test_a_third_reasoning_bound_cut_reports_and_stops() -> None:
+    """Off is the bottom. A model that still fills the ceiling with thought it
+    was told not to have is not going to answer at any setting, and the ladder
+    hands the batch to the fallback model rather than spend more on it."""
+    provider = _TruncatesUntilReasoningIsOff(answers_at=_TruncatesUntilEffortDrops._NEVER)
+
+    with pytest.raises(ReviewIncompleteError):
+        LLMReviewEngine(provider).review(_ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg())
+
+    assert provider.efforts == ["medium", "low", "none"]  # and no fourth
+
+
+def test_reasoning_off_is_not_tried_when_the_step_down_lands_there_already() -> None:
+    """Configured `minimal`, the one graded step IS the off switch. A second
+    request at the same setting would be the byte-identical call that just
+    failed, billed twice."""
+    provider = _TruncatesUntilReasoningIsOff(
+        effort="minimal", answers_at=_TruncatesUntilEffortDrops._NEVER
+    )
+
+    with pytest.raises(ReviewIncompleteError):
+        LLMReviewEngine(provider).review(_ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg())
+
+    assert provider.efforts == ["minimal", "none"]  # never "none" twice
+
+
+def test_reasoning_off_is_not_tried_when_the_step_down_cut_for_another_reason() -> None:
+    """The off switch answers a reasoning-bound cut and nothing else. A
+    step-down retry whose ANSWER outgrew the ceiling says the payload is the
+    problem, and thinking less cannot fix that."""
+
+    class _AnswerOutgrowsAtLow(_TruncatesUntilReasoningIsOff):
+        def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+            effort = opts.get("reasoning_effort", self._effort)
+            if effort == "low":
+                self.efforts.append(effort)
+                raise ProviderTruncated(
+                    _CEILING, text="", reasoning_tokens=10, output_tokens=_REASONING_CEILING
+                )
+            return super().complete(messages, model, **opts)
+
+    provider = _AnswerOutgrowsAtLow(answers_at=_TruncatesUntilEffortDrops._NEVER)
+
+    with pytest.raises(ReviewIncompleteError):
+        LLMReviewEngine(provider).review(_ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg())
+
+    assert provider.efforts == ["medium", "low"]  # payload-bound at low: no off retry
+
+
+class _StepsDownThenAnswerOutgrows(_TruncatesUntilEffortDrops):
+    """Thinks past the ceiling at its default; at the floor, the ANSWER outgrows it.
+
+    The shape the long-horizon benchmark recorded (lgtmaybe 3.1.3, effort and
+    `max_tokens` unset, a 16,384 ceiling): the whole batch spent the ceiling
+    thinking, the step-down to `low` cut the thinking, mostly to 6-41% of it, then
+    wrote findings until the cap, and the lens was lost with nothing posted.
+    A one-file piece answers at `low`.
+
+    Wired through the REAL adapter on an `openai-compatible` route with nothing
+    configured, the way the benchmark ran its local vLLM model.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(effort=None, answers_at=_TruncatesUntilEffortDrops._NEVER)
+        self._adapter = LiteLLMProvider(
+            model="openai/local-inference-lab/Qwen4-35B-A3B-NVFP4",
+            api_base="http://127.0.0.1:8000/v1",
+        )
+        self.calls: list[tuple[str | None, bool]] = []
+
+    def lower_reasoning_effort(self) -> dict[str, Any] | None:
+        return self._adapter.lower_reasoning_effort()
+
+    def disable_reasoning(self) -> dict[str, Any] | None:
+        return self._adapter.disable_reasoning()
+
+    def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+        diff = "\n".join(str(m.get("content", "")) for m in messages)
+        effort = opts.get("reasoning_effort")
+        whole = _shows(diff, "one.py", "two.py")
+        self.calls.append((effort, whole))
+        if effort is None:
+            raise ProviderTruncated(_CEILING, text="", reasoning_tokens=16384, output_tokens=16384)
+        if whole:
+            raise ProviderTruncated(_CEILING, text="", reasoning_tokens=3600, output_tokens=16384)
+        path = "one.py" if _shows(diff, "one.py") else "two.py"
+        return ProviderResult(
+            text=_finding_json(path, _ADDED[path]), input_tokens=5, output_tokens=5
+        )
+
+
+def test_a_step_down_whose_answer_outgrows_the_ceiling_splits_at_the_lower_effort() -> None:
+    """The step-down fixed the thinking and exposed a payload-bound cut, which
+    has its own remedy: the split. Without it the lens was lost: 6 of the 7
+    lenses the long-horizon runs lost went exactly this way. The pieces keep the
+    lower effort, since the default already failed on thought and halving the
+    diff does not halve that."""
+    provider = _StepsDownThenAnswerOutgrows()
+
+    findings, summary = LLMReviewEngine(provider).review(
+        _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg()
+    )
+
+    assert provider.calls == [(None, True), (_EFFORT_FLOOR, True), *[(_EFFORT_FLOOR, False)] * 2]
+    assert sorted(f.path for f in findings) == ["one.py", "two.py"]
+    assert "reasoning_effort" in summary
+
+
+def test_a_piece_at_the_lower_effort_that_truncates_again_takes_no_further_step() -> None:
+    """Bounded like every rung: a piece carrying the step-down's effort is a
+    retry, so a cut there reports instead of stepping down or switching off."""
+
+    class _PiecesThinkTooLong(_StepsDownThenAnswerOutgrows):
+        def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+            diff = "\n".join(str(m.get("content", "")) for m in messages)
+            if opts.get("reasoning_effort") and not _shows(diff, "one.py", "two.py"):
+                self.calls.append((opts["reasoning_effort"], False))
+                raise ProviderTruncated(
+                    _CEILING, text="", reasoning_tokens=16384, output_tokens=16384
+                )
+            return super().complete(messages, model, **opts)
+
+    provider = _PiecesThinkTooLong()
+
+    with pytest.raises(ReviewIncompleteError):
+        LLMReviewEngine(provider).review(_ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg())
+
+    assert provider.calls == [(None, True), (_EFFORT_FLOOR, True), *[(_EFFORT_FLOOR, False)] * 2]
+
+
+def test_the_off_switch_reaches_an_openrouter_route_through_the_real_adapter() -> None:
+    """End to end through the REAL adapter methods, in the shape the failure
+    arrived in: an OpenRouter GLM route with nothing configured. The floor goes
+    out nested, and so does off — the flat param would be dropped there."""
+
+    class _GlmThroughOpenRouter(_TruncatesUntilReasoningIsOff):
+        def __init__(self) -> None:
+            super().__init__(effort=None, answers_at="none")
+            self._adapter = LiteLLMProvider(model="openrouter/z-ai/glm-5.3-flash")
+
+        def lower_reasoning_effort(self) -> dict[str, Any] | None:
+            return self._adapter.lower_reasoning_effort()
+
+        def disable_reasoning(self) -> dict[str, Any] | None:
+            return self._adapter.disable_reasoning()
+
+        def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+            nested = opts.get("extra_body", {}).get("reasoning", {})
+            return super().complete(messages, model, reasoning_effort=nested.get("effort"))
+
+    provider = _GlmThroughOpenRouter()
+
+    findings, _summary = LLMReviewEngine(provider).review(
+        _ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg()
+    )
+
+    assert provider.efforts == [None, _EFFORT_FLOOR, "none"]
+    assert [f.title for f in findings] == ["unchecked value in one.py"]
 
 
 def test_a_failed_step_down_is_not_reported_as_a_recovery() -> None:
@@ -636,12 +943,14 @@ def test_an_incapable_route_reports_rather_than_re_sending_the_same_request() ->
     be byte-identical to the first, billed twice for one answer."""
 
     class _IncapableRoute(_TruncatesUntilEffortDrops):
-        model = "openai/gpt-5.5"
-        default_opts: dict[str, Any] = {}
-        _effort_override_supported = False
-        lower_reasoning_effort = LiteLLMProvider.lower_reasoning_effort
+        def __init__(self) -> None:
+            super().__init__(effort=None, answers_at=_EFFORT_FLOOR)
+            self._adapter = LiteLLMProvider(model="openai/gpt-5.5", effort_override_supported=False)
 
-    provider = _IncapableRoute(effort=None, answers_at=_EFFORT_FLOOR)
+        def lower_reasoning_effort(self) -> dict[str, Any] | None:
+            return self._adapter.lower_reasoning_effort()
+
+    provider = _IncapableRoute()
 
     with pytest.raises(ReviewIncompleteError):
         LLMReviewEngine(provider).review(_ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg())
@@ -760,3 +1069,315 @@ def test_the_step_down_respects_a_termination_signal() -> None:
         clear_interrupt()
 
     assert provider.efforts == ["medium"]
+
+
+# --- The same truncation, seen by the parser instead of the adapter -----------
+#
+# Two detectors, and until now only one of them was wired to the ladder above.
+#
+# The adapter's test (litellm_provider._map_response) is `finish_reason ==
+# "length"` or the response spending a ceiling we configured. A route that
+# reports neither — litellm rewrites any finish reason it does not recognise to
+# `stop`, and a model can stop mid-JSON well short of the cap — arrives looking
+# like a clean finish, and only `parse_findings` notices the object never closed.
+#
+# That is not a different failure. It is the same cut-off generation, and the
+# same batch is still the thing that asked for more answer than one call could
+# hold. Measured: one gateway model reported 43.2% completeness on 100k-token
+# inputs — over half its lens calls returning nothing parseable — while a model
+# whose route DOES declare the ceiling recovered from the identical condition.
+# The difference bought recovery, not accuracy.
+
+
+def _clean_but_cut_off(text: str) -> ProviderResult:
+    """A response the route calls finished, whose body stops mid-object.
+
+    `output_tokens` deliberately sits well under any ceiling and no reasoning
+    breakdown is reported, so nothing here trips the adapter's test — this is
+    the shape that reaches the engine as a success.
+    """
+    return ProviderResult(text=text, input_tokens=10, output_tokens=120)
+
+
+class _CutsOffUntilSmaller(FakeProvider):
+    """Returns an unterminated body for the whole batch; answers a half cleanly.
+
+    The parse-path twin of ``_TruncatesUntilSmaller`` — identical behaviour,
+    reported through a clean ``ProviderResult`` rather than an exception.
+    """
+
+    def __init__(self, partial: str = "") -> None:
+        super().__init__()
+        self.diffs: list[str] = []
+        self._partial = partial or '{"findings": [{"path": "one.py", "li'
+
+    def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+        diff = "\n".join(str(m.get("content", "")) for m in messages)
+        self.diffs.append(diff)
+        if _shows(diff, "one.py", "two.py"):
+            return _clean_but_cut_off(self._partial)
+        path = "one.py" if _shows(diff, "one.py") else "two.py"
+        anchor = "first_change = os.getcwd()" if path == "one.py" else "second_change = sys.maxsize"
+        return ProviderResult(text=_finding_json(path, anchor), input_tokens=5, output_tokens=5)
+
+
+def test_a_parser_detected_truncation_is_split_like_any_other() -> None:
+    """The lens is recovered, not lost, when only the parser saw the cut.
+
+    Which detector fired is an accident of what the route reports. It must not
+    decide whether the batch gets its remedy.
+    """
+    provider = _CutsOffUntilSmaller()
+    findings, _summary = LLMReviewEngine(provider).review(
+        _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg()
+    )
+
+    assert sorted(f.path for f in findings) == ["one.py", "two.py"]
+    assert len(provider.diffs) == 3  # the cut-off call, then one per half
+    assert sum(_shows(d, "one.py", "two.py") for d in provider.diffs) == 1
+
+
+def test_a_parser_detected_truncation_keeps_its_salvage_through_the_split() -> None:
+    """The findings completed before the cut ride along, as on the other path."""
+    partial = _cut_off_json("one.py", "early_change = os.sep", "sep is never validated")
+    findings, _summary = LLMReviewEngine(_CutsOffUntilSmaller(partial)).review(
+        _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg()
+    )
+
+    titles = sorted(f.title for f in findings)
+    assert "sep is never validated" in titles  # salvaged from the cut-off body
+    assert "unchecked value in two.py" in titles  # produced by the split
+    salvaged = next(f for f in findings if f.title == "sep is never validated")
+    assert salvaged.category == ReviewCategory.security.value
+
+
+def test_a_parser_detected_truncation_that_split_cleanly_reports_no_failure() -> None:
+    """A lens the split recovered is a lens that answered.
+
+    The incomplete notice exists to stop a half-answer reading as a clean bill of
+    health. Once the pieces covered the batch there is no half-answer left, and
+    firing it anyway would train readers to ignore it.
+    """
+    _findings, summary = LLMReviewEngine(_CutsOffUntilSmaller()).review(
+        _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]), _cfg()
+    )
+
+    assert "results may be incomplete" not in summary
+
+
+def test_split_pieces_carry_their_own_blocks_not_the_batchs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #768: a piece must not inherit the batch's per-file blocks.
+
+    A piece shows a subset of the batch's files, so the batch's blocks are
+    wrong for it twice over: the intent/spec not-visible lists omit the sibling
+    piece's files (the very omission recomputing the HIDDEN block prevents),
+    and the hints and directory rules cover files the piece cannot see. Every
+    per-batch block is rebuilt for the piece's own file set.
+    """
+    from lgtmaybe.engine.static_analysis import ToolFinding
+
+    spec_dir = tmp_path / ".kiro" / "specs" / "payment-links"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "requirements.md").write_text(
+        "### Requirement 1\n\n1. WHEN a link is created THEN it SHALL expire in 30 days\n",
+        encoding="utf-8",
+    )
+    (spec_dir / "tasks.md").write_text(
+        "- [ ] 1.1 Add the model\n- [ ] 1.2 Enforce the expiry in one.py\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    hint_one = ToolFinding(
+        tool="bandit",
+        path="one.py",
+        line=2,
+        rule="B101",
+        message="hint only for one.py",
+        severity=Severity.medium,
+    )
+    hint_two = ToolFinding(
+        tool="bandit",
+        path="two.py",
+        line=2,
+        rule="B307",
+        message="hint only for two.py",
+        severity=Severity.medium,
+    )
+    monkeypatch.setattr(
+        "lgtmaybe.engine.stages.run_static_analysis",
+        lambda files, cfg: [hint_one, hint_two],
+    )
+    cfg = ReviewConfig(
+        provider=Provider.openrouter,
+        model="deepseek/deepseek-v4-pro",
+        categories=[ReviewCategory.security, ReviewCategory.intent, ReviewCategory.spec],
+        reflect=False,
+        directory_rules=[
+            DirectoryRule(paths=["one.py"], instructions="RULE ONE ONLY"),
+            DirectoryRule(paths=["two.py"], instructions="RULE TWO ONLY"),
+        ],
+    )
+    ctx = _ctx(_TWO_FILE_DIFF, ["one.py", "two.py"]).model_copy(
+        update={
+            "title": "ship the two-file change",
+            # Static analysis only runs when head text travels with the context,
+            # so without this the hint assertions below would hold vacuously.
+            "file_contents": {
+                "one.py": "import os\nprint(os.name)\n",
+                "two.py": "import sys\nprint(sys.argv)\n",
+            },
+        }
+    )
+
+    provider = _TruncatesUntilSmaller()
+    LLMReviewEngine(provider).review(ctx, cfg)
+
+    ones = [d for d in provider.diffs if _shows(d, "one.py") and not _shows(d, "two.py")]
+    assert ones, "the batch split into per-file pieces"
+    # Rules and hints never cover a file the piece cannot see — and the piece's
+    # own file's rule and hint must be there, or a regression that drops
+    # per-piece blocks entirely would pass the negative assertions below.
+    assert all("RULE ONE ONLY" in d for d in ones)
+    assert all("hint only for one.py" in d for d in ones)
+    assert all("RULE TWO ONLY" not in d for d in ones)
+    assert all("hint only for two.py" not in d for d in ones)
+    # The intent lens's piece names the sibling file as NOT SHOWN, so a promise
+    # delivered in two.py is "not shown", never "undone".
+    intent_piece = next(d for d in ones if "===INTENT_START===" in d)
+    intent_block = intent_piece.split("===INTENT_START===")[1].split("===INTENT_END===")[0]
+    assert "ship the two-file change" in intent_block
+    assert "two.py" in intent_block
+    # The spec lens's piece gets the same correction: a requirement delivered
+    # in two.py is not shown to it, never undelivered.
+    spec_piece = next(d for d in ones if "===SPEC_START===" in d)
+    spec_block = spec_piece.split("===SPEC_START===")[1].split("===SPEC_END===")[0]
+    assert "two.py" in spec_block
+
+
+class _ThinksPastTheDefaultCeiling(RecoveringFakeProvider):
+    """Needs more than the default 16,384 tokens, and answers when it gets them.
+
+    The recovery steps are the REAL adapter's, built by the factory with nothing
+    configured but the route, so the seam between the two is under test."""
+
+    def __init__(self, needs: int, provider: Provider, **configured: Any) -> None:
+        super().__init__()
+        self._needs = needs
+        self._adapter = build_provider(
+            provider, "some/thinker", api_base="http://x/v1", **configured
+        )
+        self.sent: list[tuple[int, str | None]] = []
+
+    def raise_output_ceiling(self) -> tuple[int, dict[str, Any]] | None:
+        return self._adapter.raise_output_ceiling()
+
+    def lower_reasoning_effort(self) -> dict[str, Any] | None:
+        return {"reasoning_effort": "low"}
+
+    def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+        ceiling = opts.get("max_tokens", self._adapter.default_opts["max_tokens"])
+        effort = opts.get("reasoning_effort")
+        self.sent.append((ceiling, effort))
+        if effort == "low" or ceiling >= self._needs:
+            return ProviderResult(
+                text=_finding_json("one.py", "first_change = os.getcwd()"),
+                input_tokens=10,
+                output_tokens=10,
+            )
+        raise ProviderTruncated(_CEILING, text="", reasoning_tokens=ceiling, output_tokens=ceiling)
+
+
+def test_the_default_skips_the_cost_of_a_larger_retry() -> None:
+    provider = _ThinksPastTheDefaultCeiling(30_000, Provider.openrouter)
+
+    LLMReviewEngine(provider).review(_ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg())
+
+    assert provider.sent == [(16384, None), (16384, "low")]
+
+
+def _review_thinker(provider: _ThinksPastTheDefaultCeiling) -> tuple[list[str], str]:
+    findings, summary = LLMReviewEngine(provider).review(
+        _ctx(_ONE_FILE_ONE_HUNK, ["one.py"]), _cfg(retry_raised_ceiling=True)
+    )
+    return [f.title for f in findings], summary
+
+
+@pytest.mark.parametrize("route", [Provider.openai_compatible, Provider.openrouter])
+def test_a_cut_at_the_default_ceiling_is_retried_higher_at_the_same_effort(
+    route: Provider,
+) -> None:
+    provider = _ThinksPastTheDefaultCeiling(30_000, route)
+
+    titles, summary = _review_thinker(provider)
+
+    assert provider.sent == [(16384, None), (49152, None)]
+    assert titles == ["unchecked value in one.py"]
+    assert "higher `max_tokens`" in summary
+    assert "lower `reasoning_effort`" not in summary
+
+
+def test_thinking_that_fills_the_raised_ceiling_too_steps_down() -> None:
+    provider = _ThinksPastTheDefaultCeiling(200_000, Provider.openrouter)
+
+    titles, summary = _review_thinker(provider)
+
+    assert provider.sent == [(16384, None), (49152, None), (16384, "low")]
+    assert titles == ["unchecked value in one.py"]
+    assert "lower `reasoning_effort`" in summary
+    assert "higher `max_tokens`" not in summary
+
+
+def test_a_configured_ceiling_is_never_raised() -> None:
+    provider = _ThinksPastTheDefaultCeiling(30_000, Provider.openrouter, max_tokens=16384)
+
+    _review_thinker(provider)
+
+    assert provider.sent == [(16384, None), (16384, "low")]
+
+
+def test_ollama_is_never_raised_past_the_window_its_prompt_shares() -> None:
+    provider = _ThinksPastTheDefaultCeiling(30_000, Provider.ollama)
+
+    _review_thinker(provider)
+
+    assert provider.sent == [(16384, None), (16384, "low")]
+
+
+class _AnswersInProse(_ThinksPastTheDefaultCeiling):
+    """Cut at every default-ceiling call, and never finds the findings shape at
+    the step named by *prose_at*, a ``(max_tokens, effort)`` pair."""
+
+    def __init__(self, prose_at: tuple[int, str | None]) -> None:
+        super().__init__(10**6, Provider.openrouter)
+        self._prose_at = prose_at
+
+    def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+        if not opts.get("defer_truncation"):  # the reformat call, not a lens call
+            return ProviderResult(text="still prose", input_tokens=1, output_tokens=1)
+        ceiling = opts.get("max_tokens", 16384)
+        if (ceiling, opts.get("reasoning_effort")) == self._prose_at:
+            self.sent.append(self._prose_at)
+            return ProviderResult(text="Looks fine to me.", input_tokens=1, output_tokens=1)
+        return super().complete(messages, model, **opts)
+
+
+def test_an_unparseable_raised_reply_goes_straight_to_the_step_down() -> None:
+    provider = _AnswersInProse(prose_at=(49152, None))
+
+    titles, _ = _review_thinker(provider)
+
+    assert provider.sent == [(16384, None), (49152, None), (16384, "low")]
+    assert titles == ["unchecked value in one.py"]
+
+
+def test_the_schemaless_re_ask_after_a_step_down_is_not_raised_again() -> None:
+    """That re-ask carries no effort, so it looks like a first call. The lens
+    has already paid for its one raised retry."""
+    provider = _AnswersInProse(prose_at=(16384, "low"))
+
+    with pytest.raises(ReviewIncompleteError):
+        _review_thinker(provider)
+
+    assert provider.sent.count((49152, None)) == 1

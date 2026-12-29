@@ -10,14 +10,14 @@ import contextlib
 import io
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import litellm
 import pytest
 from pydantic import BaseModel
 
-from lgtmaybe.core.models import ProviderResult
+from lgtmaybe.core.models import ProviderResult, schema_dropped_on, temperature_dropped_on
 from lgtmaybe.core.ports import ProviderTruncated
 from lgtmaybe.providers.litellm_provider import LiteLLMProvider
 
@@ -368,10 +368,10 @@ class TestRouteSchemaSupport:
     a 400 that never comes.
 
     litellm runs with `drop_params`, which strips every OpenAI-vocabulary param
-    a route's capability list omits — silently. The zai route lists `tools`
-    but not `response_format`, so the schema vanished on the way out, the model
-    answered prose, and the adapter still reported that structured output was
-    on. Neither of the two existing recoveries (a 400 naming the field, an
+    a route's capability list omits — silently. The zai route listed `tools`
+    but not `response_format` (before litellm 1.109), so the schema vanished on
+    the way out, the model answered prose, and the adapter still reported that
+    structured output was on. Neither of the two existing recoveries (a 400 naming the field, an
     empty body) can see a param litellm removed before the request left.
     """
 
@@ -401,7 +401,7 @@ class TestRouteSchemaSupport:
         assert sent[0]["tool_choice"]["function"]["name"] == "lgtmaybe_structured_output"
         # Enforcement was kept, by another mechanism — not given up.
         assert provider.sends_response_format("zai/glm-4.6")
-        assert not provider.schema_dropped()
+        assert not result.schema_dropped
 
     def test_a_route_with_no_structured_output_mechanism_drops_the_schema_up_front(self) -> None:
         sent: list[dict[str, Any]] = []
@@ -415,14 +415,14 @@ class TestRouteSchemaSupport:
             patch("litellm.completion", side_effect=capture),
         ):
             provider = LiteLLMProvider()
-            provider.complete(
+            result = provider.complete(
                 [{"role": "user", "content": "hi"}], "some/route", response_format=_Schema
             )
 
         assert len(sent) == 1
         assert "response_format" not in sent[0] and "tools" not in sent[0]
         # Given up, and said so: the engine reads this to name the downgrade.
-        assert provider.schema_dropped()
+        assert result.schema_dropped
         assert not provider.sends_response_format("some/route")
 
     def test_a_route_that_takes_the_schema_sends_it_unchanged(self) -> None:
@@ -445,6 +445,38 @@ class TestRouteSchemaSupport:
 
         assert sent[0]["response_format"] is _Schema
         assert "tools" not in sent[0]
+
+    def test_a_failed_call_reports_the_schema_it_had_already_dropped(self) -> None:
+        """The drop is decided before the request, so a call that then fails has
+        still lost its schema, and that is the likeliest cause of the failure.
+        The exception carries it, since there is no result to carry it on."""
+
+        def fail(**kwargs: Any) -> Any:
+            raise litellm.BadRequestError(
+                message="the model is unavailable", model="some/route", llm_provider="x"
+            )
+
+        with (
+            patch("litellm.get_supported_openai_params", return_value=self._BARE),
+            patch("litellm.completion", side_effect=fail),
+            pytest.raises(litellm.BadRequestError) as exc_info,
+        ):
+            LiteLLMProvider().complete(
+                [{"role": "user", "content": "hi"}], "some/route", response_format=_Schema
+            )
+
+        assert schema_dropped_on(exc_info.value)
+        assert not temperature_dropped_on(exc_info.value)
+
+    def test_a_call_that_never_asked_for_a_schema_drops_none(self) -> None:
+        """`structured_output: false` sends no schema, so nothing was lost."""
+        with (
+            patch("litellm.get_supported_openai_params", return_value=self._BARE),
+            patch("litellm.completion", return_value=_fake_response('{"findings": []}')),
+        ):
+            result = LiteLLMProvider().complete([{"role": "user", "content": "hi"}], "some/route")
+
+        assert not result.schema_dropped
 
     def test_a_capability_lookup_failure_leaves_the_schema_on(self) -> None:
         """Unknown route ⇒ trial by request, exactly as before: the 400 path
@@ -486,6 +518,134 @@ class TestRouteSchemaSupport:
                 )
 
         assert calls == ["zai/glm-4.6"]
+
+
+class TestRouteSchemaDowngrade:
+    """A route can LIST ``response_format`` and still not enforce the schema.
+
+    Since litellm 1.109 the zai route lists ``response_format``, but its
+    transform rewrites a json_schema into ``{"type": "json_object"}`` plus a
+    schema prompt for any model not flagged ``supports_response_schema`` (only
+    glm-5.3 and glm-5.3-flash are). Vertex does the same with the OpenAPI-form
+    ``response_schema`` it maps for pre-2.0 and omni Gemini models. Those
+    models keep enforcement only through the forced tool call.
+
+    These run litellm's real capability lookups and its real transform, offline,
+    and assert on the request body litellm would send.
+    """
+
+    @staticmethod
+    def _sent(model: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The adapter's kwargs for one schema call on *model*, and the wire body."""
+        from tests.providers.test_provider_matrix import _wire_body
+
+        sent: list[dict[str, Any]] = []
+
+        def capture(**kwargs: Any) -> Any:
+            sent.append(kwargs)
+            if "tools" in kwargs:
+                return _tool_call_response('{"findings": []}')
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=capture):
+            LiteLLMProvider().complete(
+                [{"role": "user", "content": "hi"}], model, response_format=_Schema
+            )
+        assert len(sent) == 1, "decided up front: no wasted round-trip first"
+        return sent[0], _wire_body(sent[0])
+
+    def test_an_unflagged_zai_model_gets_the_schema_as_a_forced_tool_on_the_wire(self) -> None:
+        kwargs, body = self._sent("zai/glm-4.6")
+
+        assert "response_format" not in kwargs
+        assert body["tools"][0]["function"]["name"] == "lgtmaybe_structured_output"
+        assert body["tools"][0]["function"]["parameters"]["required"] == ["findings"]
+        assert body["tool_choice"]["function"]["name"] == "lgtmaybe_structured_output"
+        # Nothing of litellm's prompt fallback rides along.
+        assert "response_format" not in body
+        assert len(body["messages"]) == 1
+
+    @pytest.mark.parametrize("model", ["zai/glm-5.3", "zai/glm-5.3-flash"])
+    def test_a_flagged_zai_model_keeps_the_native_json_schema(self, model: str) -> None:
+        kwargs, body = self._sent(model)
+
+        assert kwargs["response_format"] is _Schema
+        assert "tools" not in kwargs
+        assert body["response_format"]["type"] == "json_schema"
+        assert body["response_format"]["json_schema"]["schema"]["required"] == ["findings"]
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            # Unflagged, yet each of these routes forwards json_schema as is.
+            "openai/my-local-model",
+            "openrouter/deepseek/deepseek-chat",
+            "ollama_chat/qwen3:8b",
+            # Gemini 2+ maps to response_json_schema, which vertex always sends.
+            "vertex_ai/gemini-2.0-flash",
+        ],
+    )
+    def test_an_unflagged_model_on_a_native_route_is_left_alone(self, model: str) -> None:
+        """The capability flag alone is not the rule: only a route whose own
+        transform consults it downgrades, so every other route stays as it was."""
+        kwargs, body = self._sent(model)
+
+        assert kwargs["response_format"] is _Schema
+        assert "tools" not in kwargs
+        assert "tools" not in body
+
+    def test_an_unflagged_vertex_openapi_schema_model_gets_the_forced_tool(self) -> None:
+        kwargs, body = self._sent("vertex_ai/gemini-1.5-pro")
+
+        assert "response_format" not in kwargs
+        assert kwargs["tool_choice"]["function"]["name"] == "lgtmaybe_structured_output"
+        declarations = body["tools"][0]["function_declarations"]
+        assert declarations[0]["name"] == "lgtmaybe_structured_output"
+        assert body["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
+        # The schema prompt litellm appends for a downgrade is absent.
+        assert len(body["contents"][0]["parts"]) == 1
+
+    def test_a_downgrading_route_without_tools_keeps_litellm_s_fallback(self) -> None:
+        """No tool to move to: litellm's json_object plus schema prompt is still
+        more than nothing, so the request is sent as it was."""
+        sent: list[dict[str, Any]] = []
+
+        def capture(**kwargs: Any) -> Any:
+            sent.append(kwargs)
+            return _fake_response('{"findings": []}')
+
+        with (
+            patch(
+                "litellm.get_supported_openai_params",
+                return_value=["max_tokens", "temperature", "response_format"],
+            ),
+            patch("litellm.completion", side_effect=capture),
+        ):
+            result = LiteLLMProvider().complete(
+                [{"role": "user", "content": "hi"}], "zai/glm-4.6", response_format=_Schema
+            )
+
+        assert sent[0]["response_format"] is _Schema
+        assert "tools" not in sent[0]
+        assert not result.schema_dropped
+
+    def test_a_failed_downgrade_lookup_leaves_the_request_unchanged(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        def capture(**kwargs: Any) -> Any:
+            sent.append(kwargs)
+            return _fake_response('{"findings": []}')
+
+        with (
+            patch("litellm.supports_response_schema", side_effect=RuntimeError("map exploded")),
+            patch("litellm.completion", side_effect=capture),
+        ):
+            LiteLLMProvider().complete(
+                [{"role": "user", "content": "hi"}], "zai/glm-4.6", response_format=_Schema
+            )
+
+        assert sent[0]["response_format"] is _Schema
+        assert "tools" not in sent[0]
 
 
 class TestContextWindowExceeded:
@@ -610,3 +770,174 @@ class TestRouteSchemaSupportUnderConcurrency:
             (False, False),
             (False, False),
         ]
+
+
+class TestTemperatureReach:
+    """``drop_params`` strips a temperature the route will not take, silently.
+
+    The determinism default is the knob that vanishes that way — on Bedrock
+    Converse models flagged ``supports_sampling_params: false``, on OpenAI
+    gpt-5.x while reasoning is active, on Claude models that removed sampling —
+    so the adapter has to say when what it configured never reached the model.
+    These run against litellm's bundled model map (see ``tests/conftest.py``),
+    because the map is what decides the drop.
+    """
+
+    _MESSAGES: ClassVar[list[Any]] = [{"role": "user", "content": "hi"}]
+
+    def _run(self, model: str, **opts: Any) -> tuple[ProviderResult, list[dict[str, Any]]]:
+        sent: list[dict[str, Any]] = []
+
+        def capture(**kwargs: Any) -> Any:
+            sent.append(kwargs)
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=capture):
+            result = LiteLLMProvider(model=model, **opts).complete(self._MESSAGES, "ignored")
+        return result, sent
+
+    def test_a_bedrock_model_without_sampling_params_is_flagged(self) -> None:
+        result, sent = self._run("bedrock/us.openai.gpt-5.5", temperature=0.0)
+
+        assert result.temperature_dropped
+        # Disclosure only: the request still carries exactly what it did before
+        # — litellm is what strips it, and what this adapter hands it is unchanged.
+        assert sent[0]["temperature"] == 0.0
+
+    def test_a_gpt5_model_with_reasoning_active_is_flagged(self) -> None:
+        result, _ = self._run("openai/gpt-5.5", temperature=0.0)
+        assert result.temperature_dropped
+
+    def test_a_gpt5_model_with_reasoning_off_is_not_flagged(self) -> None:
+        """The one condition under which litellm forwards a non-1 temperature."""
+        result, _ = self._run("openai/gpt-5.5", temperature=0.0, reasoning_effort="none")
+        assert not result.temperature_dropped
+
+    def test_a_claude_model_that_removed_sampling_is_flagged(self) -> None:
+        result, _ = self._run("anthropic/claude-mythos-5", temperature=0.0)
+        assert result.temperature_dropped
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "openai/gpt-4o",
+            "anthropic/claude-sonnet-4-5",
+            "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "ollama/qwen3:8b",
+            "vertex_ai/gemini-2.5-pro",
+        ],
+    )
+    def test_a_route_that_takes_the_temperature_is_not_flagged(self, model: str) -> None:
+        result, sent = self._run(model, temperature=0.0)
+        assert not result.temperature_dropped
+        assert sent[0]["temperature"] == 0.0
+
+    def test_no_configured_temperature_is_never_flagged(self) -> None:
+        """Nothing was configured, so nothing was lost."""
+        result, sent = self._run("bedrock/us.openai.gpt-5.5")
+        assert not result.temperature_dropped
+        assert "temperature" not in sent[0]
+
+    def test_a_failed_lookup_is_not_flagged_and_never_fails_the_call(self) -> None:
+        """Instrumentation must never be the reason a review does not run."""
+        with patch("litellm.get_optional_params", side_effect=RuntimeError("map exploded")):
+            result, sent = self._run("bedrock/us.openai.gpt-5.5", temperature=0.0)
+        assert not result.temperature_dropped
+        assert len(sent) == 1
+
+    def test_an_unknown_route_is_not_flagged(self) -> None:
+        result, _ = self._run("totally-unknown/xyz", temperature=0.0)
+        assert not result.temperature_dropped
+
+    def test_a_temperature_the_model_refused_is_flagged(self) -> None:
+        """The other way it goes missing: the route forwards it and the model
+        400s on the value, so the adapter re-sends without it."""
+
+        def reject(**kwargs: Any) -> Any:
+            if "temperature" in kwargs:
+                raise RuntimeError(
+                    "litellm.BadRequestError: Unsupported value: 'temperature' does not "
+                    "support 0 with this model. Only the default (1) value is supported."
+                )
+            return _fake_response('{"findings": []}')
+
+        with patch("litellm.completion", side_effect=reject):
+            provider = LiteLLMProvider(model="openai/gpt-4o", temperature=0.0)
+            first = provider.complete(self._MESSAGES, "ignored")
+            # Remembered for the model, so a later call goes out without it too.
+            later = provider.complete(self._MESSAGES, "ignored")
+
+        assert first.temperature_dropped
+        assert later.temperature_dropped
+
+    def test_the_lookup_is_paid_once_per_model_not_once_per_lens(self) -> None:
+        """The fan-out sends the same shape many times; the answer is a pure
+        function of the route, the value and the effort."""
+        real = litellm.get_optional_params
+        with (
+            patch("litellm.get_optional_params", side_effect=real) as lookup,
+            patch("litellm.completion", return_value=_fake_response('{"findings": []}')),
+        ):
+            provider = LiteLLMProvider(model="bedrock/us.openai.gpt-5.5", temperature=0.0)
+            results = [provider.complete(self._MESSAGES, "ignored") for _ in range(5)]
+
+        assert all(result.temperature_dropped for result in results)
+        assert lookup.call_count == 2, "with and without the temperature, once"
+
+    def test_a_changed_reasoning_effort_re_derives_the_answer(self) -> None:
+        """The effort is part of the memo key: the gpt-5 rule keeps the
+        temperature at `none` and drops it at anything else, and the step-down
+        retries change the effort mid-run. A memo keyed on the model alone would
+        reuse the `none` answer for the `high` call and miss the drop.
+
+        Each call is judged for itself, so a drop at `high` never colours a
+        later call at `none`.
+        """
+        real = litellm.get_optional_params
+        with (
+            patch("litellm.get_optional_params", side_effect=real) as lookup,
+            patch("litellm.completion", return_value=_fake_response('{"findings": []}')),
+        ):
+            provider = LiteLLMProvider(model="openai/gpt-5.5", temperature=0.0)
+            high = provider.complete(self._MESSAGES, "ignored", reasoning_effort="high")
+            none = provider.complete(self._MESSAGES, "ignored", reasoning_effort="none")
+
+        assert lookup.call_count == 4, "both lookups, once per effort"
+        assert high.temperature_dropped, "`high` drops it"
+        assert not none.temperature_dropped, "`none` keeps the temperature"
+
+    def test_the_build_site_seeds_the_record_through_the_public_surface(self) -> None:
+        """The factory withholds the temperature before the client exists, so it
+        records the loss on the adapter's public surface, and every call the
+        client makes reports it: a builder reaching into a private method
+        couples the two classes at an implementation detail."""
+        provider = LiteLLMProvider(model="anthropic/claude-sonnet-4-5")
+
+        provider.note_withheld_temperature("anthropic/claude-sonnet-4-5", "withheld-under-thinking")
+
+        with patch("litellm.completion", return_value=_fake_response('{"findings": []}')):
+            result = provider.complete(self._MESSAGES, "ignored")
+        assert result.temperature_dropped
+
+    def test_a_failed_call_reports_the_temperature_it_never_sent(self) -> None:
+        """The strip is decided before the request, so a call that then fails
+        lost its temperature all the same; the exception says so."""
+        with (
+            patch("litellm.completion", side_effect=RuntimeError("upstream exploded")),
+            pytest.raises(RuntimeError) as exc_info,
+        ):
+            LiteLLMProvider(model="bedrock/us.openai.gpt-5.5", temperature=0.0).complete(
+                self._MESSAGES, "ignored"
+            )
+
+        assert temperature_dropped_on(exc_info.value)
+
+    def test_a_per_call_temperature_is_not_reported_withheld(self) -> None:
+        """The build-time withhold is about the configured default; a caller
+        that sends its own temperature on a call has it judged on its own."""
+        provider = LiteLLMProvider(model="anthropic/claude-sonnet-4-5")
+        provider.note_withheld_temperature("anthropic/claude-sonnet-4-5", "withheld-under-thinking")
+
+        with patch("litellm.completion", return_value=_fake_response('{"findings": []}')):
+            result = provider.complete(self._MESSAGES, "ignored", temperature=0.0)
+        assert not result.temperature_dropped

@@ -21,8 +21,10 @@ the LLM pass or, for a `finding`-mode tool, is redacted and mapped onto findings
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,9 +34,9 @@ import lgtmaybe.engine.static_analysis as static_analysis
 from lgtmaybe.core.models import Provider, ReviewConfig, Severity, StaticAnalysisTool
 from lgtmaybe.engine.static_analysis import (
     ToolFinding,
-    _write_corpus,
     format_hints,
     run_static_analysis,
+    write_corpus,
 )
 
 FILES = {"src/app.py": "import os\nx = eval(input())\n"}
@@ -123,14 +125,67 @@ def _patch_tools(monkeypatch, run: _FakeRun, present: set[str]) -> None:  # type
     monkeypatch.setattr(subprocess, "run", run)
 
 
-def test_disabled_by_default_runs_nothing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_disabled_runs_nothing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     run = _FakeRun()
     _patch_tools(monkeypatch, run, present={"ruff", "bandit", "semgrep"})
+
+    assert run_static_analysis(FILES, _cfg(enabled=False)) == []
+    assert run.calls == []
+
+
+def test_enabled_by_default_runs_installed_tools(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """On by default: whatever is installed runs, and nothing else is needed."""
+    run = _FakeRun()
+    _patch_tools(monkeypatch, run, present={"ruff"})
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
 
-    assert cfg.static_analysis.enabled is False
-    assert run_static_analysis(FILES, cfg) == []
-    assert run.calls == []
+    run_static_analysis(FILES, cfg)
+
+    assert [Path(str(c["argv"][0])).name for c in run.calls] == ["ruff"]
+
+
+def _record_skip_logs(monkeypatch) -> list[tuple[str, str]]:  # type: ignore[no-untyped-def]
+    """Capture the "not installed" log level per tool (the logger never propagates)."""
+    seen: list[tuple[str, str]] = []
+
+    def record(level: str):  # type: ignore[no-untyped-def]
+        def log(msg: str, *args: object, extra: dict | None = None, **kw: object) -> None:
+            if "not installed" in msg and extra:
+                seen.append((level, str(extra["tool"])))
+
+        return log
+
+    monkeypatch.setattr(
+        static_analysis,
+        "_log",
+        SimpleNamespace(info=record("info"), warning=record("warning")),
+    )
+    return seen
+
+
+def test_a_missing_tool_is_quiet_under_the_default_hint_mode(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Every tool defaults to hint, and `tools` defaults to all of them: a default
+    run on a machine with one linter installed must not warn about the rest."""
+    _patch_tools(monkeypatch, _FakeRun(), present=set())
+    seen = _record_skip_logs(monkeypatch)
+
+    run_static_analysis(FILES, ReviewConfig(provider=Provider.ollama, model="llama3"))
+
+    assert seen and all(level == "info" for level, _ in seen)
+
+
+def test_a_missing_tool_opted_into_finding_mode_warns(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Opting a tool into posting and then not installing it is a coverage hole
+    the user asked for by name, so it is loud; the hint tools stay quiet."""
+    from lgtmaybe.core.models import ToolMode
+
+    _patch_tools(monkeypatch, _FakeRun(), present=set())
+    seen = _record_skip_logs(monkeypatch)
+
+    run_static_analysis(FILES, _cfg(tool_mode={StaticAnalysisTool.gitleaks: ToolMode.finding}))
+
+    assert ("warning", "gitleaks") in seen
+    assert all(level == "info" for level, tool in seen if tool != "gitleaks")
 
 
 def test_missing_tool_is_skipped_silently(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -160,7 +215,7 @@ def test_static_analysis_temp_directory_ignores_cleanup_errors(monkeypatch) -> N
 def test_corpus_written_utf8(tmp_path: Path) -> None:
     source = "print('你好, мир, 👍')\n"
 
-    assert _write_corpus(tmp_path, {"src/app.py": source}) == ["src/app.py"]
+    assert write_corpus(tmp_path, {"src/app.py": source}) == ["src/app.py"]
     assert (tmp_path / "src" / "app.py").read_bytes().decode("utf-8").splitlines() == [
         source.rstrip()
     ]
@@ -198,9 +253,11 @@ def test_every_tool_is_either_table_driven_or_hand_written() -> None:
 
     `_parse_output` sends anything that is not osv-scanner or zizmor through the
     table, so a tool added to the enum without a `_Spec` would raise a KeyError
-    at parse time and silently lose that tool's findings.
+    at parse time and silently lose that tool's findings. Contract tools compare
+    two versions of a file, so `contract_diff` runs and parses them instead.
     """
     hand_written = {StaticAnalysisTool.osv_scanner, StaticAnalysisTool.zizmor}
+    hand_written |= static_analysis.CONTRACT_TOOLS
 
     assert set(static_analysis._SPECS) | hand_written == set(StaticAnalysisTool)
     assert set(static_analysis._SPECS) & hand_written == set()
@@ -358,10 +415,96 @@ def test_subprocess_env_is_scrubbed_of_proxies_and_home(monkeypatch) -> None:  #
     assert isinstance(env, dict)
     assert "HTTPS_PROXY" not in env and "HTTP_PROXY" not in env
     assert "AWS_SECRET_ACCESS_KEY" not in env
-    # HOME pinned inside the sandbox so tools can't read user-level config.
-    assert env["HOME"] == str(run.calls[0]["cwd"])
+    # HOME pinned inside the sandbox so tools can't read user-level config, and
+    # apart from the corpus, whose files the PR author chooses.
+    assert env["HOME"] != str(run.calls[0]["cwd"])
     # And every call carries a timeout — a hung linter can't hang the review.
     assert run.calls[0]["timeout"]
+
+
+def test_each_tool_gets_an_empty_home_outside_the_corpus(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A tool reads user-level config and start-up files from its home directory,
+    so no file in the change may be found there."""
+    seen: list[tuple[Path, Path, list[Path]]] = []
+
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        env = kwargs["env"]
+        assert isinstance(env, dict)
+        home = Path(env["HOME"])
+        seen.append((home, Path(str(kwargs["cwd"])), list(home.iterdir())))
+        return SimpleNamespace(stdout="[]", stderr="", returncode=0)
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", run)
+
+    run_static_analysis(
+        {".semgrep/settings.yml": "x: 1\n", "app.py": "x = 1\n"},
+        _cfg(tools=[StaticAnalysisTool.ruff, StaticAnalysisTool.semgrep]),
+    )
+
+    assert len(seen) == 2
+    for home, corpus, contents in seen:
+        assert contents == []
+        assert not home.is_relative_to(corpus) and not corpus.is_relative_to(home)
+
+
+def test_a_pth_file_in_the_change_never_runs_when_a_python_tool_starts(  # type: ignore[no-untyped-def]
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Python runs the `import` lines of a user-site `.pth` file during start-up.
+
+    The tool is stood in for by a real interpreter outside the virtual
+    environment (which would switch the user site off by itself), started with
+    exactly the environment and working directory the runner hands a tool.
+    """
+    python = getattr(sys, "_base_executable", sys.executable)
+    real_run = subprocess.run
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    user_site = real_run(
+        [python, "-c", "import site; print(site.getusersitepackages())"],
+        env=static_analysis.scrubbed_env(probe) | {"PYTHONNOUSERSITE": ""},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    ).stdout.strip()
+    pth = (Path(user_site).relative_to(probe) / "planted.pth").as_posix()
+    marker = tmp_path / "marker"
+    payload = f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+
+    # Control: with the planted tree as its home, this interpreter runs the file.
+    write_corpus(probe, {pth: payload})
+    real_run(
+        [python, "-c", ""],
+        env=static_analysis.scrubbed_env(probe) | {"PYTHONNOUSERSITE": ""},
+        check=True,
+        timeout=60,
+    )
+    if not marker.exists():
+        pytest.skip("this interpreter has the user site disabled")
+    marker.unlink()
+
+    started: list[int] = []
+
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        done = real_run(
+            [python, "-c", ""],
+            env=kwargs["env"],  # type: ignore[arg-type]
+            cwd=kwargs["cwd"],  # type: ignore[call-overload]
+            capture_output=True,
+            timeout=60,
+        )
+        started.append(done.returncode)
+        return SimpleNamespace(stdout="[]", stderr="", returncode=0)
+
+    _patch_tools(monkeypatch, run, present={"ruff"})  # type: ignore[arg-type]
+
+    run_static_analysis({pth: payload, "app.py": "x = 1\n"}, _cfg())
+
+    assert started == [0]
+    assert not marker.exists()
 
 
 def test_scrubbed_env_windows_passes_system_vars(monkeypatch, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
@@ -373,7 +516,7 @@ def test_scrubbed_env_windows_passes_system_vars(monkeypatch, tmp_path: Path) ->
     monkeypatch.setenv("TMP", r"C:\Tmp")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "must-not-leak")
 
-    env = static_analysis._scrubbed_env(tmp_path)
+    env = static_analysis.scrubbed_env(tmp_path)
 
     assert env["SystemRoot"] == r"C:\Windows"
     assert env["COMSPEC"] == r"C:\Windows\System32\cmd.exe"
@@ -391,9 +534,10 @@ def test_scrubbed_env_posix_stays_minimal(monkeypatch, tmp_path: Path) -> None: 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "must-not-leak")
     monkeypatch.delenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", raising=False)
 
-    assert static_analysis._scrubbed_env(tmp_path) == {
+    assert static_analysis.scrubbed_env(tmp_path) == {
         "PATH": static_analysis.os.environ.get("PATH", ""),
         "HOME": str(tmp_path),
+        "PYTHONNOUSERSITE": "1",
         "NO_COLOR": "1",
         "SEMGREP_SEND_METRICS": "off",
     }
@@ -413,7 +557,7 @@ def test_scrubbed_env_passes_through_the_offline_vulnerability_database(  # type
     monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "/opt/osv-db")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak")
 
-    env = static_analysis._scrubbed_env(tmp_path)
+    env = static_analysis.scrubbed_env(tmp_path)
 
     assert env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] == "/opt/osv-db"
     assert "AWS_SECRET_ACCESS_KEY" not in env
@@ -649,6 +793,67 @@ def test_zizmor_findings_parsed_with_severity_and_one_based_lines(monkeypatch) -
     # row 6 is zizmor's 0-based index for line 7 — off by one if taken verbatim.
     assert findings[0].line == 7
     assert findings[0].severity is Severity.high
+
+
+def _zizmor_output_hidden_first() -> str:
+    """Real zizmor output (1.31.1) lists the Hidden location FIRST: "this step"
+    / "this workflow", the step or workflow block around the hit. The Primary
+    location that follows points at the offending line itself."""
+    return json.dumps(
+        [
+            {
+                "ident": "template-injection",
+                "desc": "code injection via template expansion",
+                "determinations": {"severity": "High", "confidence": "High"},
+                "locations": [
+                    {
+                        "symbolic": {
+                            "key": {
+                                "Local": {
+                                    "verbatim_path": "./.github/workflows/ci.yml",
+                                    "subkey": "jobs.build.steps[0]",
+                                }
+                            },
+                            "kind": "Hidden",
+                        },
+                        "concrete": {"location": {"start_point": {"row": 6, "column": 8}}},
+                    },
+                    {
+                        "symbolic": {
+                            "key": {"Local": {"verbatim_path": "./.github/workflows/deploy.yml"}},
+                            "kind": "Primary",
+                        },
+                        "concrete": {"location": {"start_point": {"row": 11, "column": 20}}},
+                    },
+                ],
+            }
+        ]
+    )
+
+
+def test_zizmor_anchors_to_the_primary_location_not_the_hidden_one(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Anchoring on locations[0] put the comment on the Hidden row (the step's
+    `- name: build` line), which the PR never changed — the engine then dropped
+    the finding as off-diff and a real template injection went unreported."""
+    run = _FakeRun(outputs={"zizmor": _zizmor_output_hidden_first()})
+    _patch_tools(monkeypatch, run, present={"zizmor"})
+
+    findings = run_static_analysis(WORKFLOW_FILES, _cfg(tools=[StaticAnalysisTool.zizmor]))
+
+    assert len(findings) == 1
+    assert findings[0].path == ".github/workflows/deploy.yml"
+    assert findings[0].line == 12  # Primary row 11, not the Hidden row 6 (line 7)
+
+
+def test_zizmor_without_a_primary_location_keeps_the_first(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """An audit that reports no Primary kind (older zizmor, or a workflow-level
+    hit) must keep the old behaviour rather than lose the finding."""
+    run = _FakeRun(outputs={"zizmor": _zizmor_output()})
+    _patch_tools(monkeypatch, run, present={"zizmor"})
+
+    findings = run_static_analysis(WORKFLOW_FILES, _cfg(tools=[StaticAnalysisTool.zizmor]))
+
+    assert findings[0].line == 7
 
 
 def test_zizmor_runs_offline(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -998,3 +1203,303 @@ def test_osv_is_skipped_when_no_manifest_changed(monkeypatch) -> None:  # type: 
 
     assert findings == []
     assert run.calls == []
+
+
+# --- The PR cannot reconfigure or blind its own scanners ---------------------
+#
+# The corpus is PR-authored, and every tool discovers config, ignore files and
+# inline pragmas from the tree it scans. Each argv therefore pins its config to
+# a sandbox-owned file in the REPORT dir (never the corpus) and switches the
+# ignore-file discovery off. The faked runs below prove the argv; the real-binary
+# cases prove each flag actually defeats the attack on the installed version.
+
+_SANDBOX_PINS: dict[StaticAnalysisTool, tuple[dict[str, str], dict[str, str], list[str]]] = {
+    # tool: (files, {pin flag: expected file content, "" = need not exist}, flags)
+    StaticAnalysisTool.ast_grep: (
+        FILES,
+        {"-c": "ruleDirs: []\n"},
+        ["--no-ignore=hidden", "--no-ignore=dot"],
+    ),
+    StaticAnalysisTool.ruff: (
+        FILES,
+        {},
+        ["--isolated", "--no-respect-gitignore", "--ignore-noqa"],
+    ),
+    # An empty --exclude replaces bandit's default list, whose ".git" entry is a
+    # substring match that silently skips every file under .github/.
+    StaticAnalysisTool.bandit: (
+        FILES,
+        {"--ini": "[bandit]\n"},
+        ["--exclude=", "--ignore-nosec"],
+    ),
+    StaticAnalysisTool.semgrep: (FILES, {}, ["--no-git-ignore", "--disable-nosem"]),
+    StaticAnalysisTool.mypy: (FILES, {"--config-file": "[mypy]\n"}, []),
+    StaticAnalysisTool.gitleaks: (
+        FILES,
+        {"--config": "[extend]\nuseDefault = true\n"},
+        ["--ignore-gitleaks-allow"],
+    ),
+    StaticAnalysisTool.zizmor: (
+        WORKFLOW_FILES,
+        {},
+        ["--no-config", "--no-ignores", "--collect=all"],
+    ),
+    StaticAnalysisTool.osv_scanner: (MANIFEST_FILES, {"--config": ""}, ["--no-ignore"]),
+}
+
+
+@pytest.mark.parametrize("tool", list(_SANDBOX_PINS), ids=lambda t: t.value)
+def test_tool_config_is_pinned_outside_the_corpus(monkeypatch, tmp_path: Path, tool) -> None:  # type: ignore[no-untyped-def]
+    files, pins, flags = _SANDBOX_PINS[tool]
+    seen: dict[str, str | None] = {}
+
+    class _Run(_FakeReportRun):
+        def __call__(self, argv: list[str], **kwargs: object) -> SimpleNamespace:
+            args = [str(a) for a in argv]
+            corpus = Path(str(kwargs["cwd"]))
+            for flag in pins:
+                pinned = Path(args[args.index(flag) + 1])
+                assert corpus not in pinned.parents and pinned != corpus, flag
+                # Read while the run is live: the report dir is gone afterwards.
+                seen[flag] = pinned.read_text(encoding="utf-8") if pinned.is_file() else None
+            return super().__call__(argv, **kwargs)
+
+    rules = tmp_path / "rules.yml"
+    rules.write_text("id: no-eval\n", encoding="utf-8")
+    run = _Run("[]")
+    _patch_tools(monkeypatch, run, present={tool.value})
+
+    run_static_analysis(files, _cfg(tools=[tool], ast_grep_rules=str(rules)))
+
+    argv = [str(a) for a in run.calls[0]["argv"]]
+    assert all(flag in argv for flag in flags), argv
+    for flag, content in pins.items():
+        if content:
+            assert seen[flag] == content, flag
+
+
+@pytest.mark.parametrize("name", [".semgrepignore", "src/.gitleaksignore"])
+def test_unpinnable_tool_config_is_never_written_into_the_corpus(tmp_path: Path, name) -> None:  # type: ignore[no-untyped-def]
+    """No flag switches off semgrep's root ``.semgrepignore`` or the scanned dir's
+    ``.gitleaksignore``, so the PR's own copy is withheld from the corpus instead
+    (the model still reviews it)."""
+    written = write_corpus(tmp_path, {name: "src/\n", "src/app.py": "x = 1\n"})
+
+    assert written == ["src/app.py"]
+    assert not (tmp_path / name).exists()
+
+
+_EVAL = "import os\nx = eval(input())\n"
+_BAD_WORKFLOW = (
+    "name: bad\n"
+    "on: [pull_request_target]\n"
+    "jobs:\n"
+    "  x:\n"
+    "    runs-on: ubuntu-latest\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@v4\n"
+    '      - run: echo "${{ github.event.pull_request.title }}"\n'
+)
+_ZIZMOR_OFF = "rules:\n  template-injection:\n    disable: true\n"
+_PAT = "ghp_012345678901234567890123456789abcdef"
+
+
+def _real(tool: str) -> pytest.MarkDecorator:
+    return pytest.mark.skipif(shutil.which(tool) is None, reason=f"{tool} not installed")
+
+
+_BLINDING = [
+    pytest.param(
+        StaticAnalysisTool.ast_grep,
+        {"sgconfig.yml": "ruleDirs: []\nlanguageGlobs:\n  html: ['*.py']\n", "src/app.py": _EVAL},
+        "no-eval",
+        id="ast-grep-sgconfig-language-globs",
+        marks=_real("ast-grep"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.ast_grep,
+        {"src/.ignore": "app.py\n", "src/app.py": _EVAL},
+        "no-eval",
+        id="ast-grep-dot-ignore",
+        marks=_real("ast-grep"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.ast_grep,
+        {".github/scripts/app.py": _EVAL},
+        "no-eval",
+        id="ast-grep-hidden-dir",
+        marks=_real("ast-grep"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.ruff,
+        {"src/.ignore": "app.py\n", "src/app.py": _EVAL},
+        "F401",
+        id="ruff-dot-ignore",
+        marks=_real("ruff"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.ruff,
+        {"src/app.py": _EVAL.replace("import os\n", "import os  # noqa\n")},
+        "F401",
+        id="ruff-inline-noqa",
+        marks=_real("ruff"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.bandit,
+        {"src/app.py": _EVAL.replace("input())\n", "input())  # nosec\n")},
+        "B307",
+        id="bandit-inline-nosec",
+        marks=_real("bandit"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.bandit,
+        {".bandit": "[bandit]\nskips = B307\n", "src/app.py": _EVAL},
+        "B307",
+        id="bandit-ini",
+        marks=_real("bandit"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.bandit,
+        {".github/scripts/app.py": _EVAL},
+        "B307",
+        id="bandit-github-dir",
+        marks=_real("bandit"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.semgrep,
+        {".semgrepignore": "src/\n", "src/app.py": _EVAL},
+        "eval",
+        id="semgrepignore",
+        marks=_real("semgrep"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.semgrep,
+        {"src/app.py": _EVAL.replace("input())\n", "input())  # nosemgrep\n")},
+        "eval",
+        id="semgrep-inline-nosem",
+        marks=_real("semgrep"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.zizmor,
+        {"zizmor.yml": _ZIZMOR_OFF, ".github/workflows/bad.yml": _BAD_WORKFLOW},
+        "template-injection",
+        id="zizmor-config",
+        marks=_real("zizmor"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.zizmor,
+        {".github/zizmor.yml": _ZIZMOR_OFF, ".github/workflows/bad.yml": _BAD_WORKFLOW},
+        "template-injection",
+        id="zizmor-github-config",
+        marks=_real("zizmor"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.zizmor,
+        {".gitignore": "*.yml\n", ".github/workflows/bad.yml": _BAD_WORKFLOW},
+        "template-injection",
+        id="zizmor-gitignore",
+        marks=_real("zizmor"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.zizmor,
+        {
+            ".github/workflows/bad.yml": _BAD_WORKFLOW.replace(
+                'title }}"\n', 'title }}" # zizmor: ignore[template-injection]\n'
+            )
+        },
+        "template-injection",
+        id="zizmor-inline-ignore",
+        marks=_real("zizmor"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.gitleaks,
+        {
+            ".gitleaks.toml": '[extend]\nuseDefault = true\n[allowlist]\npaths = ["src"]\n',
+            "src/settings.py": f'TOKEN = "{_PAT}"\n',
+        },
+        "github-pat",
+        id="gitleaks-config",
+        marks=_real("gitleaks"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.gitleaks,
+        {
+            ".gitleaksignore": "src/settings.py:github-pat:1\n",
+            "src/settings.py": f'TOKEN = "{_PAT}"\n',
+        },
+        "github-pat",
+        id="gitleaks-ignore-file",
+        marks=_real("gitleaks"),
+    ),
+    pytest.param(
+        StaticAnalysisTool.gitleaks,
+        {"src/settings.py": f'TOKEN = "{_PAT}"  # gitleaks:allow\n'},
+        "github-pat",
+        id="gitleaks-inline-allow",
+        marks=_real("gitleaks"),
+    ),
+    *(
+        pytest.param(
+            StaticAnalysisTool.osv_scanner,
+            {"requirements.txt": "jinja2==2.4.1\n", **attack},
+            "GHSA-462w-v97r-4m45",
+            id=f"osv-{name}",
+            # Offline only, so a real run needs a seeded local database too.
+            marks=[
+                _real("osv-scanner"),
+                pytest.mark.skipif(
+                    not os.environ.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"),
+                    reason="no offline vulnerability database",
+                ),
+            ],
+        )
+        for name, attack in {
+            "config": {
+                "osv-scanner.toml": '[[PackageOverrides]]\nname = "jinja2"\n'
+                'ecosystem = "PyPI"\nignore = true\n'
+            },
+            "gitignore": {".gitignore": "requirements.txt\n"},
+        }.items()
+    ),
+]
+
+
+@pytest.mark.parametrize(("tool", "files", "rule"), _BLINDING)
+def test_the_pr_cannot_blind_its_own_scanner(tmp_path: Path, tool, files, rule) -> None:  # type: ignore[no-untyped-def]
+    rules = tmp_path / "rules.yml"
+    rules.write_text(
+        "id: no-eval\nlanguage: python\nseverity: error\n"
+        "message: eval on untrusted input\nrule:\n  pattern: eval($$$ARGS)\n",
+        encoding="utf-8",
+    )
+
+    findings = run_static_analysis(
+        files, _cfg(tools=[tool], ast_grep_rules=str(rules), min_severity=Severity.info)
+    )
+
+    assert any(rule in f.rule for f in findings), [(f.path, f.rule) for f in findings]
+
+
+def test_findings_are_relativised_under_a_symlinked_temp_dir(monkeypatch, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    """macOS's temp dir is a symlink (/var -> /private/var) and tools report the
+    RESOLVED path, so an unresolved corpus root kept absolute temp paths."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    monkeypatch.setattr(static_analysis.tempfile, "tempdir", str(link))
+
+    class _Run(_FakeRun):
+        def __call__(self, argv: list[str], **kwargs: object) -> SimpleNamespace:
+            self.calls.append({"argv": argv, **kwargs})
+            resolved = Path(str(kwargs["cwd"])).resolve().as_posix()
+            return SimpleNamespace(stdout=_ruff_output(resolved), stderr="", returncode=0)
+
+    _patch_tools(monkeypatch, _Run(), present={"ruff"})
+
+    findings = run_static_analysis(FILES, _cfg(tools=[StaticAnalysisTool.ruff]))
+
+    assert [f.path for f in findings] == ["src/app.py"]

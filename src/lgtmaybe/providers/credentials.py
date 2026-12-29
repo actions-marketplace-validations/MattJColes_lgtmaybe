@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lgtmaybe.core.models import Provider
+from lgtmaybe.providers import chatgpt
 from lgtmaybe.providers.factory import (
     DEFAULT_OLLAMA_BASE,
     OPENAI_COMPATIBLE_PLACEHOLDER_KEY,
@@ -27,13 +28,23 @@ _WINDOWS = os.name == "nt"
 class AuthConfig:
     api_key: str | None = None
     api_base: str | None = None
-    # An Azure AD (Entra) bearer token for keyless Azure OpenAI — set instead of
-    # api_key when ambient cloud creds (GitHub OIDC / managed identity) are used.
-    azure_ad_token: str | None = None
+    # Returns a fresh Azure AD (Entra) bearer token for keyless Azure OpenAI — set
+    # instead of api_key when ambient cloud creds (GitHub OIDC / managed identity)
+    # are used. A provider, not a token: litellm calls it per request, so a review
+    # that outlives one token (~an hour) is not 401'd part-way through.
+    azure_ad_token_provider: Callable[[], str] | None = None
 
 
 # Data-plane scope for Azure OpenAI / Cognitive Services AD tokens.
 _AZURE_OPENAI_SCOPE = "https://cognitiveservices.azure.com/.default"
+
+_AZURE_KEYLESS_GUIDANCE = (
+    "azure requires credentials. Either set AZURE_API_KEY (or pass "
+    "--api-key) for key-based auth, or configure keyless Azure AD "
+    "credentials: GitHub OIDC via azure/login (needs id-token: write "
+    "and a federated credential on your Entra app), or a local "
+    "'az login' / managed identity."
+)
 
 # Env var carrying the key, for the plain API-key providers. Looked up (not
 # .get) on purpose: a provider missing here is a bug, and a KeyError names it
@@ -45,7 +56,75 @@ _ENV_VAR: dict[Provider, str] = {
 }
 
 
-def _default_gcp_probe() -> bool:
+# The endpoint variables that go with each provider. An endpoint the developer put
+# in one of these is their own choice.
+_BASE_ENV_VARS: dict[Provider, tuple[str, ...]] = {
+    Provider.openai: ("OPENAI_BASE_URL", "OPENAI_API_BASE"),
+    Provider.anthropic: ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"),
+    Provider.openrouter: ("OPENROUTER_API_BASE",),
+    Provider.azure: ("AZURE_API_BASE",),
+    Provider.ollama: ("OLLAMA_API_BASE",),
+    Provider.openai_compatible: ("OPENAI_COMPATIBLE_API_BASE",),
+    Provider.zai: ("ZAI_API_BASE",),
+}
+
+
+def _sends_credential(provider: Provider, api_base: str, api_key: str | None) -> bool:
+    """Whether a review against *api_base* would carry a credential to it."""
+    if provider is Provider.chatgpt:
+        return False  # `resolve_credentials` drops the endpoint
+    if provider is Provider.openai_compatible:
+        # Keyless servers are sent a placeholder, never another provider's key. The
+        # OpenAI client adds OPENAI_CUSTOM_HEADERS, which can carry a token.
+        return bool(
+            api_key
+            or os.environ.get("OPENAI_COMPATIBLE_API_KEY")
+            or os.environ.get("OPENAI_CUSTOM_HEADERS")
+        )
+    if provider is Provider.ollama:
+        # litellm sends OLLAMA_API_KEY as a bearer token. The built-in address
+        # receives it with or without a configured endpoint.
+        return api_base.rstrip("/") != DEFAULT_OLLAMA_BASE and bool(
+            os.environ.get("OLLAMA_API_KEY")
+        )
+    return True
+
+
+def require_own_api_base(
+    provider: Provider,
+    api_base: str,
+    *,
+    api_key: str | None,
+    user_api_base: object,
+    source: Path,
+) -> None:
+    """Refuse a repository file's ``api_base`` that would redirect a credential.
+
+    *source* is the ``.lgtmaybe.yml`` found in the working directory. Whoever
+    wrote the branch under review may have written it, so it cannot choose where
+    the developer's credential goes unless the developer named the same endpoint,
+    in their user config (*user_api_base*) or the provider's environment
+    variable. Raises ValueError saying how to allow it.
+    """
+    if not _sends_credential(provider, api_base, api_key):
+        return
+    variables = _BASE_ENV_VARS.get(provider, ())
+    own = [user_api_base, *(os.environ.get(name) for name in variables)]
+    wanted = api_base.rstrip("/")
+    if any(isinstance(url, str) and url.rstrip("/") == wanted for url in own):
+        return
+    env_hint = f", set {variables[0]}" if variables else ""
+    raise ValueError(
+        f"{source} sets api_base to {api_base!r}, and your {provider.value} credentials "
+        "would be sent there. A file in the repository cannot choose that on its own, "
+        "because the author of the code under review can write it.\n"
+        f"If you trust the endpoint, pass --api-base <url>{env_hint}, run "
+        f"`lgtmaybe config set api_base <url>`, or trust the whole file with "
+        f"--config {source.name}."
+    )
+
+
+def default_gcp_probe() -> bool:
     """Detect ambient GCP credentials.
 
     Covers the CI/WIF env vars (``GOOGLE_APPLICATION_CREDENTIALS``) and a project
@@ -53,7 +132,10 @@ def _default_gcp_probe() -> bool:
     ``GCLOUD_PROJECT``, ``CLOUDSDK_CORE_PROJECT``, ``VERTEXAI_PROJECT``), plus the
     Application Default Credentials well-known file written by
     ``gcloud auth application-default login`` — which sets no env var — so the
-    documented local Vertex flow is recognised.
+    documented local Vertex flow is recognised. Past that fast path it defers to
+    ``google.auth.default()``, which alone can see metadata-server credentials
+    (GCE, GKE Workload Identity, Cloud Run, Cloud Build) — the same reason
+    Bedrock hands its chain to the AWS SDK.
     """
 
     if (
@@ -73,21 +155,31 @@ def _default_gcp_probe() -> bool:
         config_dir = (Path(appdata) if appdata else Path.home() / "AppData" / "Roaming") / "gcloud"
     else:
         config_dir = Path.home() / ".config" / "gcloud"
-    return (config_dir / "application_default_credentials.json").is_file()
+    if (config_dir / "application_default_credentials.json").is_file():
+        return True
+
+    try:
+        import google.auth  # the vertex extra
+
+        google.auth.default()
+    except Exception:  # ImportError, DefaultCredentialsError, a metadata timeout
+        return False
+    return True
 
 
-def _default_azure_token() -> str | None:
-    """Fetch an Azure AD access token for Azure OpenAI from ambient credentials.
+def _default_azure_token_provider() -> Callable[[], str]:
+    """Build a refreshing Azure AD token provider from ambient credentials.
 
     Uses azure-identity's ``DefaultAzureCredential``, which transparently covers
     GitHub OIDC workload-identity federation in CI (``AZURE_FEDERATED_TOKEN_FILE``
     + ``AZURE_CLIENT_ID`` + ``AZURE_TENANT_ID``) and local creds when developing
-    (``az login``, a managed identity, or ``AZURE_*`` env vars). Returns ``None``
-    when no ambient credential is available so the resolver can fall through to a
-    clear error.
+    (``az login``, a managed identity, or ``AZURE_*`` env vars). One token is
+    fetched up front so a missing or misconfigured credential fails at start-up
+    with the guidance, not at the first model call.
     """
     try:
-        from azure.identity import CredentialUnavailableError, DefaultAzureCredential
+        from azure.core.exceptions import ClientAuthenticationError
+        from azure.identity import DefaultAzureCredential, get_bearer_token_provider
     except ImportError as exc:
         raise ValueError(
             "keyless azure needs the azure-identity package. "
@@ -95,12 +187,15 @@ def _default_azure_token() -> str | None:
             "image already bundles it)."
         ) from exc
 
+    token_provider: Callable[[], str] = get_bearer_token_provider(
+        DefaultAzureCredential(), _AZURE_OPENAI_SCOPE
+    )
     try:
-        credential = DefaultAzureCredential()
-        token: str = credential.get_token(_AZURE_OPENAI_SCOPE).token
-        return token
-    except CredentialUnavailableError:
-        return None
+        token_provider()
+    except ClientAuthenticationError as exc:
+        # The chain's own detail (e.g. an AADSTS code) names what is misconfigured.
+        raise ValueError(f"{_AZURE_KEYLESS_GUIDANCE}\n{exc}") from exc
+    return token_provider
 
 
 def resolve_credentials(
@@ -109,7 +204,7 @@ def resolve_credentials(
     api_key: str | None = None,
     api_base: str | None = None,
     ambient_probe: Callable[[], bool] | None = None,
-    azure_token_provider: Callable[[], str | None] | None = None,
+    azure_token_provider: Callable[[], str] | None = None,
 ) -> AuthConfig:
     """Resolve auth for the given provider.
 
@@ -122,7 +217,7 @@ def resolve_credentials(
         return AuthConfig(api_base=api_base)
 
     if provider is Provider.vertex:
-        probe = ambient_probe if ambient_probe is not None else _default_gcp_probe
+        probe = ambient_probe if ambient_probe is not None else default_gcp_probe
         if not probe():
             raise ValueError(
                 "vertex requires ambient GCP credentials. "
@@ -147,20 +242,12 @@ def resolve_credentials(
 
         # Keyless: ambient Azure AD creds — GitHub OIDC federation in CI, or a
         # local 'az login' / managed identity. No static key is stored.
-        get_token = (
-            azure_token_provider if azure_token_provider is not None else _default_azure_token
+        token_provider = (
+            azure_token_provider
+            if azure_token_provider is not None
+            else _default_azure_token_provider()
         )
-        token = get_token()
-        if token:
-            return AuthConfig(api_base=base, azure_ad_token=token)
-
-        raise ValueError(
-            "azure requires credentials. Either set AZURE_API_KEY (or pass "
-            "--api-key) for key-based auth, or configure keyless Azure AD "
-            "credentials — GitHub OIDC via azure/login (needs id-token: write "
-            "and a federated credential on your Entra app), or a local "
-            "'az login' / managed identity."
-        )
+        return AuthConfig(api_base=base, azure_ad_token_provider=token_provider)
 
     if provider is Provider.ollama:
         return AuthConfig(api_base=api_base or DEFAULT_OLLAMA_BASE)
@@ -176,6 +263,20 @@ def resolve_credentials(
         # endpoint). An explicit base overrides it for the China / coding-plan
         # endpoints (e.g. https://open.bigmodel.cn/api/paas/v4).
         return AuthConfig(api_key=key, api_base=api_base or os.environ.get("ZAI_API_BASE"))
+
+    if provider is Provider.chatgpt:
+        # A subscription sign-in, not a key: litellm reads the stored token
+        # itself. Checked and renewed here, once, so a missing or dead sign-in
+        # fails at start-up instead of inside every concurrent lens call.
+        if not chatgpt.signed_in():
+            raise ValueError(
+                "chatgpt uses a ChatGPT Plus or Pro subscription, not an API key, "
+                f"and no sign-in was found at {chatgpt.token_file()}. Run "
+                "'lgtmaybe login chatgpt' once on this machine. It is for local "
+                "reviews only: in CI use --provider openai with an OPENAI_API_KEY."
+            )
+        chatgpt.refresh()
+        return AuthConfig()
 
     if provider is Provider.openai_compatible:
         base = api_base or os.environ.get("OPENAI_COMPATIBLE_API_BASE")

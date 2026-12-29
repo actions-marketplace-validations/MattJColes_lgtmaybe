@@ -8,6 +8,7 @@ shapes and JSON parsing are verified end to end.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -283,6 +284,62 @@ def test_malformed_runner_output_is_tolerated(tmp_path: Path) -> None:
     assert resolve("foo") == []
 
 
+def test_the_subprocess_does_not_inherit_the_parent_env(tmp_path: Path, monkeypatch) -> None:
+    """The runner shells out over untrusted text (boundaries scans PR-head
+    files), so it gets the same scrubbed environment as static analysis and the
+    risk scan: no credentials to leak, and a HOME apart from the scan tree."""
+
+    import lgtmaybe.engine.astgrep as astgrep_module
+
+    monkeypatch.setenv("LGTMAYBE_TEST_SENTINEL", "a-secret")
+    captured: dict[str, object] = {}
+
+    class _Proc:
+        stdout = "[]"
+
+    def fake_run(argv, **kwargs):  # type: ignore[no-untyped-def]
+        captured.update(kwargs)
+        return _Proc()
+
+    monkeypatch.setattr(astgrep_module.subprocess, "run", fake_run)
+
+    assert astgrep_module._default_runner("ast-grep", "language: python\n", tmp_path) == "[]"
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert "LGTMAYBE_TEST_SENTINEL" not in env
+    assert env.get("PATH")  # the binary itself still resolves
+    # Neither the user's home nor the scanned tree.
+    assert env.get("HOME") not in (None, os.environ.get("HOME"), str(tmp_path))
+    # The hard timeout is the sandbox's other half and stays as it was.
+    assert captured["timeout"] == astgrep_module._SCAN_TIMEOUT
+
+
+def test_the_subprocess_home_is_kept_apart_from_a_file_target(tmp_path: Path, monkeypatch) -> None:
+    """A single-file target (boundaries scans PR-head files one at a time)
+    does not share its directory with HOME."""
+    import lgtmaybe.engine.astgrep as astgrep_module
+
+    target = tmp_path / "app.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    class _Proc:
+        stdout = "[]"
+
+    def fake_run(argv, **kwargs):  # type: ignore[no-untyped-def]
+        captured.update(kwargs)
+        return _Proc()
+
+    monkeypatch.setattr(astgrep_module.subprocess, "run", fake_run)
+
+    assert astgrep_module._default_runner("ast-grep", "language: python\n", target) == "[]"
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env.get("HOME") not in (None, str(target), str(tmp_path))
+
+
 @pytest.mark.skipif(shutil.which("ast-grep") is None, reason="ast-grep binary not installed")
 def test_real_ast_grep_finds_definitions_across_languages(tmp_path: Path) -> None:
     pkg = tmp_path / "pkg"
@@ -299,3 +356,139 @@ def test_real_ast_grep_finds_definitions_across_languages(tmp_path: Path) -> Non
     assert resolve("already_applied") == ["pkg/ledger.py"]
     assert resolve("markApplied") == ["app.ts"]
     assert resolve("does_not_exist_anywhere") == []
+
+
+@pytest.mark.skipif(shutil.which("ast-grep") is None, reason="ast-grep binary not installed")
+class TestClassQualifiedLookup:
+    """`Class.method` when more files define `method` than the cap lets through."""
+
+    @pytest.fixture
+    def tree(self, tmp_path: Path) -> Path:
+        # The wanted files sort last, so taking the first matches always misses them.
+        files = {
+            f"a{i}.py": f"class Other{i}:\n    def __init__(self): pass\n"
+            "    def run(self): pass\n    def render(self): pass\n"
+            for i in range(5)
+        }
+        files["z_model.py"] = (
+            "class Model:\n    @traced\n    def __init__(self): self.size = 1\n"
+            "    async def run(self): pass\n"
+        )
+        files["z_row.py"] = "@dataclass\nclass Row(Base):\n    size: int = 1\n"
+        files |= {f"a{i}.ts": f"class Other{i} {{ render() {{}} run() {{}} }}\n" for i in range(5)}
+        files["z_widget.ts"] = "export class Widget { render() { return 1; } }\n"
+        for path, text in files.items():
+            (tmp_path / path).write_text(text, encoding="utf-8")
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        ("symbol", "expected"),
+        [
+            ("Model.__init__", ["z_model.py"]),
+            ("pkg.models.Model.run", ["z_model.py"]),
+            ("Widget.render", ["z_widget.ts"]),
+            # Row has no constructor of its own: its class shows the fields and base.
+            ("Row.__init__", ["z_row.py", "a0.py", "a1.py"]),
+        ],
+    )
+    def test_finds_the_named_class(self, tree: Path, symbol: str, expected: list[str]) -> None:
+        resolve = build_symbol_resolver(lambda: tree)
+        assert resolve is not None
+        assert resolve(symbol) == expected
+
+    @pytest.mark.parametrize("symbol", ["run", "self.run", "runner.run", "Missing.run"])
+    def test_without_a_known_class_the_cap_still_applies(self, tree: Path, symbol: str) -> None:
+        resolve = build_symbol_resolver(lambda: tree)
+        assert resolve is not None
+        assert resolve(symbol) == ["a0.py", "a1.py", "a2.py"]
+
+    @pytest.mark.parametrize(
+        ("name", "header", "base"),
+        [
+            (
+                "row.py",
+                "class Row(\n    Mixin,\n    models.Base,\n):  # stored\n    size = 1\n",
+                "z/base.py",
+            ),
+            ("row.ts", "export class Row extends Base { size = 1; }\n", "z/base.ts"),
+        ],
+    )
+    def test_an_inherited_method_brings_the_base_class(
+        self, tree: Path, name: str, header: str, base: str
+    ) -> None:
+        body = {
+            "z/base.py": "class Base:\n    def run(self): pass\n",
+            "z/base.ts": "export class Base { run() {} }\n",
+        }
+        (tree / "z").mkdir()
+        (tree / base).write_text(body[base], encoding="utf-8")
+        (tree / name).write_text(header, encoding="utf-8")
+        resolve = build_symbol_resolver(lambda: tree)
+        assert resolve is not None
+        assert resolve("Row.run")[-1] == base
+        assert len(resolve("Row.run")) <= 3
+
+    @pytest.mark.parametrize(
+        ("header", "found"),
+        [
+            ("class Row(ABC, Generic[T], Base): pass\n", True),
+            ("class Row(  # stored:\n    Base,\n):\n    pass\n", True),
+            ("class Row: pass\nx = Base()\ny = {}\n", False),
+            ("class Row(Mixin): pass\nx = Base()\ny = {}\n", False),
+        ],
+    )
+    def test_a_base_is_read_from_the_class_header_only(
+        self, tree: Path, header: str, found: bool
+    ) -> None:
+        # Three files declare Row: one slot stays free for the base.
+        for name in ("row0.py", "row1.py", "row2.py"):
+            (tree / name).write_text(header, encoding="utf-8")
+        (tree / "z_base.py").write_text("class Base:\n    def run(self): pass\n", encoding="utf-8")
+        resolve = build_symbol_resolver(lambda: tree)
+        assert resolve is not None
+        assert ("z_base.py" in resolve("Row.run")) is found
+
+    @pytest.mark.parametrize(
+        ("packages", "expected"),
+        [
+            ("z", ["z/types.go", "z/run.go", "a0/job.go"]),
+            ("xyz", ["x/types.go", "y/types.go", "z/run.go"]),
+        ],
+    )
+    def test_a_method_declared_beside_its_type_is_found(
+        self, tmp_path: Path, packages: str, expected: list[str]
+    ) -> None:
+        # Go declares a method outside its type, often in another file of the package.
+        for i in range(5):
+            (tmp_path / f"a{i}").mkdir()
+            (tmp_path / f"a{i}" / "job.go").write_text(
+                f"package a{i}\nfunc (j *Job{i}) Run() {{}}\n", encoding="utf-8"
+            )
+        for package in packages:
+            (tmp_path / package).mkdir()
+            (tmp_path / package / "types.go").write_text(
+                f"package {package}\ntype Server struct {{ size int }}\n", encoding="utf-8"
+            )
+        (tmp_path / "z" / "run.go").write_text(
+            "package z\nfunc (s *Server) Run() {}\n", encoding="utf-8"
+        )
+        resolve = build_symbol_resolver(lambda: tmp_path)
+        assert resolve is not None
+        assert resolve("Server.Run") == expected
+
+
+def test_a_class_is_searched_for_only_past_the_cap(tmp_path: Path) -> None:
+    (tmp_path / "app.py").touch()
+    rules: list[str] = []
+    names = ["b", "a", "b"]
+
+    def runner(binary: str, rule: str, root: Path) -> str:
+        rules.append(rule)
+        return json.dumps([{"file": str(root / f"{name}.py")} for name in names])
+
+    resolve = build_symbol_resolver(
+        lambda: tmp_path, runner=runner, find_binary=lambda: _HAVE_BINARY
+    )
+    assert resolve is not None
+    assert resolve("Model.run") == ["a.py", "b.py"]
+    assert len(rules) == 1

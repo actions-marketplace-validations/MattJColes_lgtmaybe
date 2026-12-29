@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from lgtmaybe.engine.redact import REDACTED_PLACEHOLDER, redact
 
 _AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
@@ -310,6 +312,43 @@ def test_web_token_patterns_are_not_quadratic() -> None:
     assert time.perf_counter() - start < 2.0
 
 
+@pytest.mark.parametrize(
+    "pathological",
+    [
+        "pwd=" * 10_000 + ")",
+        "password=" * 5_000 + "]",
+        "pwd==" * 8_000 + ")",
+        "pwd=" + "pwd." * 10_000 + "!",
+    ],
+    ids=["bracket-end", "long-key", "double-equals", "identifier-copy-guard"],
+)
+def test_unquoted_password_pattern_is_not_quadratic(pathological: str) -> None:
+    """A long run of password keys that never yields a value must not be rescanned
+    from every key in it (a fork PR controls the diff)."""
+    import time
+
+    start = time.perf_counter()
+    redact(pathological)
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("pwd=foo.password = hunter2x", "pwd=foo.password = [REDACTED]"),
+        ("pwd=a(pwd] = hunter2x;", "pwd=a(pwd] = [REDACTED];"),
+        ("pwd=a[password] : hunter2x", "pwd=a[password] : [REDACTED]"),
+        ("pwd=user.password == hunter2x", "pwd=user.password == [REDACTED]"),
+        ("pwd=x[pwd] ==abc", "pwd=x[pwd] =[REDACTED]"),
+        ("password ==abc", "password =[REDACTED]"),
+    ],
+)
+def test_password_after_a_skipped_value_is_redacted(text: str, expected: str) -> None:
+    """A value that is ordinary code is passed over, but a password key at the end
+    of it still has its own value to redact."""
+    assert redact(text) == expected
+
+
 def test_redact_memoizes_repeated_text() -> None:
     """The same file head text is redacted at several pipeline stages (hunk
     expansion, reflection grounding, every deferral hop) — repeats must hit a
@@ -321,3 +360,417 @@ def test_redact_memoizes_repeated_text() -> None:
     info = redact.cache_info()
     assert info.hits >= 1
     assert info.misses == 1
+
+
+def test_password_pattern_stops_at_line_end() -> None:
+    """A quoted password value never spans lines: an unterminated quote on one
+    `+` line must not swallow the following lines up to the next quote — that
+    hid real code from the reviewer and shifted every later line number."""
+    diff = '+echo "enter password: "\n+read -s P\n+curl x\n+echo "done"\n'
+
+    after = redact(diff)
+
+    assert after == diff
+    assert after.count("\n") == diff.count("\n")
+
+
+def test_quoted_key_names_are_redacted() -> None:
+    """JSON / dict literals quote the key, so the `=`/`:` does not follow the
+    key name directly — those values must still be scrubbed."""
+    api = "0123456789abcdef" + "0123456789abcdef"
+    secret = "abcdefghij" + "klmnopqrstuv"
+    cases = [
+        (f'{{"api_key": "{api}"}}', api),
+        ('{"password": "hunter2hunter2"}', "hunter2hunter2"),
+        (f"{{'secret_key': '{secret}'}}", secret),
+    ]
+    for text, value in cases:
+        result = redact(text)
+        assert value not in result, text
+        assert REDACTED_PLACEHOLDER in result
+
+
+def test_github_user_to_server_token_redacted() -> None:
+    token = "ghu" + "_abcdefghijklmnopqrstuvwxyz123456"
+    result = redact(f"+client = connect({token})\n")
+    assert token not in result
+
+
+def test_quoted_password_key_prose_not_redacted() -> None:
+    """Allowing a quote after the key name must not start matching prose."""
+    text = '+msg = "Click password reset to continue"\n+label = "password"\n'
+    assert redact(text) == text
+
+
+def test_encrypted_pem_keys_redacted() -> None:
+    """Encrypted RSA (Proc-Type/DEK-Info headers), PKCS#8 encrypted, EC and
+    OPENSSH blocks are all scrubbed, line count preserved."""
+    body = "MIIEowIBAAKCAQEAtnotarealkey" + "justfortestingpurposes1234567890"
+    blocks = [
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n"
+        "\n"
+        f"{body}\n"
+        "-----END RSA PRIVATE KEY-----",
+        f"-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}\n-----END ENCRYPTED PRIVATE KEY-----",
+        f"-----BEGIN EC PRIVATE KEY-----\n{body}\n-----END EC PRIVATE KEY-----",
+        f"-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END OPENSSH PRIVATE KEY-----",
+    ]
+    for block in blocks:
+        diff = "\n".join("+" + ln for ln in block.split("\n")) + "\n"
+        after = redact(diff)
+        assert body not in after, block
+        assert after.count("\n") == diff.count("\n")
+
+
+def test_pem_markers_around_code_do_not_hide_it() -> None:
+    """Fake BEGIN/END markers around ordinary code must not redact the code:
+    a PEM body is only base64 + header characters."""
+    diff = (
+        "+# -----BEGIN PRIVATE KEY-----\n"
+        "+os.system(request.args['cmd'])\n"
+        "+# -----END PRIVATE KEY-----\n"
+    )
+    assert "os.system(request.args['cmd'])" in redact(diff)
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["import os", "x = y", "eval base64 decode this"],
+)
+def test_pem_markers_around_plain_words_do_not_hide_them(code: str) -> None:
+    """Code made only of letters, spaces and `=` fits a PEM body's character set,
+    so a fake block must be judged line by line: a key line is one unbroken
+    base64 run, never words separated by spaces."""
+    diff = f"+-----BEGIN PRIVATE KEY-----\n+{code}\n+-----END PRIVATE KEY-----\n"
+    assert code in redact(diff)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "Proc-Type: || echo hidden",
+        "DEK-Info: || echo hidden",
+        "Proc-Type: 4,ENCRYPTED; echo hidden",
+        "DEK-Info: AES-128-CBC,0123456789ABCDEF || echo hidden",
+        "DEK-Info: || echo hidden # -----END PRIVATE KEY-----",
+        "DEBUG=True",
+        "PATH=/tmp/payload",
+        "sh payloadpayloadpayload",
+        "rm /var/lib/postgresql/data",
+        "Proc-Type: 4,X /tmp/abcdefghijklmnop",
+    ],
+)
+def test_pem_markers_around_headers_and_assignments_do_not_hide_them(code: str) -> None:
+    """A PEM header name is not enough to make a line key material: its value must
+    look like the real one. A base64 line only ever carries `=` at its ends, so an
+    assignment is not key material either."""
+    diff = f"+# -----BEGIN PRIVATE KEY-----\n+{code}\n+-----END PRIVATE KEY-----\n"
+    assert code in redact(diff)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF", ""],
+        ["Proc-Type: 4,ENCRYPTED", "DEK-Info: DES-EDE3-CBC,0123456789abcdef", ""],
+        ["Proc-Type:4,ENCRYPTED  ", "DEK-Info:\tDES-CBC , 0123456789ABCDEF", ""],
+        ["Proc-Type: 4, MIC-CLEAR", "DEK-Info: DES-ECB", ""],
+    ],
+    ids=["aes", "triple-des", "loose-spacing", "no-iv"],
+)
+@pytest.mark.parametrize(
+    ("separator", "prefix"),
+    [("\n", ""), ("\n", "+"), ("\n", "    -"), ("\r\n", "+"), ("\\n", ""), ("\\r\\n", "")],
+    ids=["lf", "added", "indented-removed", "crlf", "json-escaped", "json-escaped-crlf"],
+)
+def test_pem_key_with_real_headers_redacted(
+    headers: list[str], separator: str, prefix: str
+) -> None:
+    """Encrypted keys keep their header lines, a padded short last line, and the
+    checksum line some armour adds: the whole block is still one key."""
+    body = [_B64, _B64[:20], "Zm8=", "=Xy9/"]
+    lines = ["-----BEGIN RSA PRIVATE KEY-----", *headers, *body, "-----END RSA PRIVATE KEY-----"]
+
+    after = redact(separator.join(prefix + line for line in lines))
+
+    assert "PRIVATE KEY" not in after
+    assert "DEK-Info" not in after
+    assert not [line for line in body if line in after]
+
+
+_B64 = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"
+
+
+@pytest.mark.parametrize(
+    "separator",
+    ["\\n", "\\r\\n", " "],
+    ids=["json-escaped", "json-escaped-crlf", "one-line"],
+)
+def test_pem_key_with_escaped_or_spaced_lines_redacted(separator: str) -> None:
+    """A key pasted into JSON/YAML carries literal `\\n`, and an env file often
+    holds it on one line split by spaces — both are still the whole key."""
+    lines = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        _B64,
+        _B64[:20] + "==",
+        "-----END RSA PRIVATE KEY-----",
+    ]
+    text = '{"key": "' + separator.join(lines) + '"}'
+
+    after = redact(text)
+
+    assert _B64[:16] not in after
+    assert after.startswith('{"key": "')
+
+
+def test_escaped_quote_inside_password_is_redacted_whole() -> None:
+    """An escaped quote is part of the value, not its end — the tail is secret too."""
+    after = redact('password = "abc\\"def12345"')
+    assert "def12345" not in after
+
+
+def test_pem_pattern_is_not_quadratic() -> None:
+    """Many BEGIN headers with no END must not rescan to end of text from each
+    one (a fork PR controls the diff). A generous bound stays robust on CI."""
+    import time
+
+    pathological = "-----BEGIN PRIVATE KEY-----\n" * 20_000
+    start = time.perf_counter()
+    redact(pathological)
+    assert time.perf_counter() - start < 2.0
+
+
+# ---------------------------------------------------------------------------
+# Assignment-key shapes the generic patterns missed (issue #756)
+# ---------------------------------------------------------------------------
+# Assembled from fragments so the contiguous literal never appears in source.
+
+_CLIENT_SECRET = "c" + "lientsecretvalue1234567890abcd"
+_JSON_SECRET = "s3cr3t" + "-value-0123456789abcdef"
+_GITLAB_PAT = "glpat" + "-AbCdEfGhIjKlMnOpQrSt"
+_HEADER_KEY = "api-key-value" + "-0123456789abcdef"
+_RAW_PRIVATE_KEY = "MIIEvQIBADANBgkqhkiG9w0B" + "AQEFAAOCAQ8AMIIBCgKCAQEA7xPqZmLtK4uX3nDcRfHg"
+
+
+def test_client_secret_assignment_redacted() -> None:
+    result = redact(f'+client_secret = "{_CLIENT_SECRET}"\n')
+    assert _CLIENT_SECRET not in result
+    assert REDACTED_PLACEHOLDER in result
+    assert "client_secret" in result
+
+
+def test_json_secret_key_redacted() -> None:
+    result = redact(f'{{"secret": "{_JSON_SECRET}"}}')
+    assert _JSON_SECRET not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_secret_compound_identifiers_not_redacted() -> None:
+    """The bare `secret` key must not fire on plural or compound identifiers;
+    only the tail guard (`=`, `:` right after the key) separates them."""
+    text = (
+        '+secrets = {"db_host": "db.internal.example.com"}\n'
+        '+secret_name = "db-credentials"\n'
+        "+client_secret_hash = challenge_digest\n"
+    )
+    assert redact(text) == text
+
+
+def test_secret_word_in_prose_not_redacted() -> None:
+    text = "+# The secret sauce is ordering imports before use\n"
+    assert redact(text) == text
+
+
+def test_connection_string_unquoted_password_redacted() -> None:
+    """ADO.NET / JDBC style: `Password=hunter2;` with no quotes around the
+    value, inside the quoted connection-string literal."""
+    conn = "Server=db.internal,1433;Password=" + "Hunter" + "2Hunter2;User ID=sa;"
+    result = redact(f'+cs = "{conn}"\n')
+    assert "Hunter" + "2Hunter2" not in result
+    assert REDACTED_PLACEHOLDER in result
+    # The connection-string structure stays readable for the reviewer.
+    assert "Server=db.internal,1433" in result
+    assert "User ID=sa" in result
+
+
+def test_unquoted_password_without_semicolon_redacted() -> None:
+    result = redact("+smtp_password=hunter2pass99\n")
+    assert "hunter2pass99" not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_attribute_password_copy_not_redacted() -> None:
+    """`x.password = user.password` is ordinary code, not a credential literal:
+    a value that itself names a password marks an identifier copy."""
+    text = "+account.password = user.password;\n"
+    assert redact(text) == text
+
+
+def test_password_named_identifier_copy_not_redacted() -> None:
+    """The digit guard is gone, so what keeps `password = hashed_password`
+    reviewable is the value naming a password — pin that guard."""
+    text = "+password = hashed_password\n+self.pwd = other.pwd;\n"
+    assert redact(text) == text
+
+
+def test_unquoted_password_without_digit_redacted() -> None:
+    """A digit-less credential literal must still be scrubbed: requiring a
+    digit let `Password=hunter-two;` egress to the provider."""
+    conn = "Server=db.internal,1433;Password=" + "hunter" + "-two;User ID=sa;"
+    result = redact(f'+cs = "{conn}"\n')
+    assert "hunter" + "-two" not in result
+    assert REDACTED_PLACEHOLDER in result
+    assert "Server=db.internal,1433" in result
+
+
+def test_bare_unquoted_password_without_digit_redacted() -> None:
+    result = redact("+smtp_password=huntertwopass\n")
+    assert "huntertwopass" not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_password_function_call_not_redacted() -> None:
+    text = "+password = get_password()\n"
+    assert redact(text) == text
+
+
+def test_html_password_input_not_redacted() -> None:
+    text = '+<input type="password" name="password">\n'
+    assert redact(text) == text
+
+
+def test_password_literal_embedding_the_word_redacted() -> None:
+    """The identifier-copy guard must spare only reference-shaped values.
+
+    `hunter2password` embeds the word with no dot or underscore separator, so
+    it cannot be a variable reference and must not ride the guard out."""
+    conn = "Server=db,1433;Password=" + "hunter" + "2password;User ID=sa;"
+    result = redact(f'+cs = "{conn}"\n')
+    assert "hunter" + "2password" not in result
+    assert REDACTED_PLACEHOLDER in result
+    assert "User ID=sa" in result
+
+
+def test_spaced_password_comparison_quoted_redacted() -> None:
+    """`password == "literal"` is a secret comparison; it must redact like `=`."""
+    result = redact('+if password == "hunter2pass":\n')
+    assert "hunter2pass" not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_spaced_password_comparison_unquoted_redacted() -> None:
+    text = "+assert password == hunter2pass123\n"
+    result = redact(text)
+    assert "hunter2pass123" not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_unquoted_password_with_parens_redacted() -> None:
+    """A credential literal may contain parens; only a value ending in one
+    (a call or subscript) stays reviewable."""
+    conn = "Server=db,1433;Password=" + "Tr0ub" + "(4)dor;User ID=sa;"
+    result = redact(f'+cs = "{conn}"\n')
+    assert "Tr0ub" + "(4)dor" not in result
+    assert REDACTED_PLACEHOLDER in result
+    assert "User ID=sa" in result
+
+
+def test_password_subscript_copy_not_redacted() -> None:
+    """`payload["password"]` is a lookup, not a literal; the value ends in `]`,
+    which is the subscript shape the trailing-character rule excludes."""
+    text = '+password = payload["password"]\n'
+    assert redact(text) == text
+
+
+def test_gitlab_pat_redacted() -> None:
+    """GitLab is a supported forge, so its bare PAT prefix must be scrubbed."""
+    result = redact(f'+gl = "{_GITLAB_PAT}"\n')
+    assert _GITLAB_PAT not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_glpat_with_short_suffix_not_redacted() -> None:
+    text = '+tag = "glpat-mini"\n'
+    assert redact(text) == text
+
+
+def test_glpat_suffix_length_boundary() -> None:
+    """Pin the 20-character floor from both sides: 19 is prose, 20 is a PAT."""
+    short = '+t = "glpat-' + "A" * 19 + '"\n'
+    assert redact(short) == short
+    result = redact('+t = "glpat-' + "A" * 20 + '"\n')
+    assert "glpat-" + "A" * 20 not in result
+    assert REDACTED_PLACEHOLDER in result
+
+
+def test_bracketed_api_key_header_redacted() -> None:
+    """Dict access quotes the key then closes the bracket (`key"] =`), which
+    the single optional quote after the key name could not span."""
+    result = redact(f'+headers["X-Api-Key"] = "{_HEADER_KEY}"\n')
+    assert _HEADER_KEY not in result
+    assert REDACTED_PLACEHOLDER in result
+    assert "X-Api-Key" in result
+
+
+def test_bracketed_password_key_redacted() -> None:
+    result = redact('+headers["X-Password"] = "hunter2pass"\n')
+    assert "hunter2pass" not in result
+    assert "X-Password" in result
+
+
+def test_bracketed_authorization_header_redacted() -> None:
+    secret = "eyJ" + "hbGciOiJIUzI1Niexampletokenvalue0123456789"
+    result = redact(f'+headers["Authorization"] = "Bearer {secret}"\n')
+    assert secret not in result
+    assert "Bearer" in result
+
+
+def test_bracketed_token_key_with_compound_name_not_redacted() -> None:
+    """Bracket support must not loosen the tail: `token_issuer` is not `token`."""
+    text = '+config["token_issuer"] = "auth.example.com"\n'
+    assert redact(text) == text
+
+
+def test_private_key_base64_assignment_redacted() -> None:
+    """Raw (non-PEM) base64 keys ride env assignments; the PEM block pattern
+    cannot see them."""
+    result = redact(f'+private_key = "{_RAW_PRIVATE_KEY}"\n')
+    assert _RAW_PRIVATE_KEY not in result
+    assert REDACTED_PLACEHOLDER in result
+    assert "private_key" in result
+
+
+def test_private_key_env_reference_not_redacted() -> None:
+    text = '+private_key = os.environ["PRIVATE_KEY"]\n'
+    assert redact(text) == text
+
+
+def test_generic_pattern_unquoted_bare_word_values() -> None:
+    """Pin the generic pattern's unquoted behaviour: the closing quote is
+    optional, so a bare 16-plus-char identifier after a secret-ish key is
+    redacted even though it is ordinary code, while a short value stays
+    (the length floor is the only guard without quotes)."""
+    assert redact("+secret = DATABASE_URL_DEFAULT\n") == "+secret = [REDACTED]\n"
+    assert redact("+token = session_cache_key_v2\n") == "+token = [REDACTED]\n"
+    assert redact("+client_secret = hunter2\n") == "+client_secret = hunter2\n"
+
+
+def test_redaction_keeps_relative_import_evidence() -> None:
+    statement = "const { total } = require('./cart.cjs');"
+    text = redact(f"+{statement} // {_AWS_KEY}")
+    assert statement in text
+    assert _AWS_KEY not in text
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r"])
+def test_unterminated_key_with_added_lines_is_not_exponential(line_end: str) -> None:
+    """A `+` can be a diff marker or a base64 character. Trying both on every line
+    of a block with no END doubles the time per line."""
+    import time
+
+    pathological = "-----BEGIN RSA PRIVATE KEY-----" + f"{line_end}+A" * 22 + f"{line_end}!"
+    start = time.perf_counter()
+    assert redact(pathological) == pathological
+    assert time.perf_counter() - start < 2.0

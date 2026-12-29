@@ -14,9 +14,13 @@ from lgtmaybe.core.models import (
     PRContext,
     Provider,
     ProviderResult,
+    ReviewCategory,
     ReviewConfig,
     ReviewFinding,
     Severity,
+    schema_dropped_on,
+    stamp_degradation,
+    temperature_dropped_on,
 )
 
 SNAP_DIR = Path(__file__).parent / "snapshots"
@@ -129,23 +133,37 @@ def test_review_config_api_base_defaults_to_none() -> None:
 def test_review_config_timeout_defaults_to_none_auto() -> None:
     # None means "auto" — the factory resolves a provider-aware default.
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
-    assert cfg.timeout is None
+    assert cfg.request.timeout is None
 
 
 def test_review_config_accepts_timeout() -> None:
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3", timeout=600)
-    assert cfg.timeout == 600
+    assert cfg.request.timeout == 600
+
+
+def test_review_config_accepts_the_smallest_timeout() -> None:
+    # 1 is the floor: the accepted range is "any positive number of seconds".
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3", timeout=1)
+    assert cfg.request.timeout == 1
+
+
+@pytest.mark.parametrize("timeout", [0, -30])
+def test_review_config_rejects_non_positive_timeout(timeout: int) -> None:
+    # 0 means "off" for other knobs (max_tokens, max_review_seconds), but a 0s
+    # per-call timeout fails every request at once, so it is rejected outright.
+    with pytest.raises(ValidationError, match="timeout must be a positive number of seconds"):
+        ReviewConfig(provider=Provider.ollama, model="llama3", timeout=timeout)
 
 
 def test_review_config_recursive_defaults_true() -> None:
     # RLM-style hunk walk for over-budget files is active by default.
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
-    assert cfg.recursive is True
+    assert cfg.batching.recursive is True
 
 
 def test_review_config_accepts_recursive_false() -> None:
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3", recursive=False)
-    assert cfg.recursive is False
+    assert cfg.batching.recursive is False
 
 
 def test_review_config_symbol_resolution_defaults_true() -> None:
@@ -235,12 +253,12 @@ def test_review_config_accepts_ignore_fingerprints() -> None:
 
 def test_review_config_temperature_defaults_to_zero() -> None:
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
-    assert cfg.temperature == 0.0
+    assert cfg.request.temperature == 0.0
 
 
 def test_review_config_accepts_temperature() -> None:
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3", temperature=0.7)
-    assert cfg.temperature == 0.7
+    assert cfg.request.temperature == 0.7
 
 
 def test_custom_lens_minimal_fields() -> None:
@@ -261,16 +279,31 @@ def test_reasoning_effort_rejects_an_unknown_level() -> None:
         ReviewConfig(provider=Provider.openrouter, model="vendor/m", reasoning_effort="lowish")
 
 
+def test_reasoning_effort_accepts_max() -> None:
+    """Some models take `max` as their top level and refuse `xhigh`."""
+    cfg = ReviewConfig(provider=Provider.openrouter, model="vendor/m", reasoning_effort="max")
+    assert cfg.request.reasoning_effort == "max"
+
+
 def test_reasoning_effort_defaults_to_unset() -> None:
     """Off unless asked for: a route that does not accept the param must not
     start receiving it because lgtmaybe upgraded."""
     cfg = ReviewConfig(provider=Provider.openrouter, model="vendor/m")
-    assert cfg.reasoning_effort is None
+    assert cfg.request.reasoning_effort is None
 
 
 def test_custom_lens_id_must_not_collide_with_builtin() -> None:
     with pytest.raises(ValidationError):
         CustomLens(id="security", instructions="x")
+
+
+def test_architecture_is_a_built_in_category() -> None:
+    assert ReviewCategory("architecture") is ReviewCategory.architecture
+
+
+def test_custom_lens_id_must_not_reuse_the_architecture_id() -> None:
+    with pytest.raises(ValidationError, match="collides with a built-in category"):
+        CustomLens(id="architecture", instructions="x")
 
 
 def test_custom_lens_id_must_be_non_empty() -> None:
@@ -379,6 +412,30 @@ def test_review_config_accepts_resolve_fixed_false() -> None:
     assert cfg.resolve_fixed is False
 
 
+def test_review_config_drops_broad_findings_by_default() -> None:
+    """Broad findings outside intent and spec were 9% precise on large diffs in
+    the Dec 2026 re-score, so dropping them is the default."""
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
+    assert cfg.drop_broad_findings is True
+
+
+def test_review_config_accepts_drop_broad_findings_false() -> None:
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3", drop_broad_findings=False)
+    assert cfg.drop_broad_findings is False
+
+
+def test_review_config_min_confidence_defaults_to_five() -> None:
+    """Findings the auditor scores 0-4 are dropped unless a team lowers the floor."""
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
+    assert cfg.min_confidence == 5
+
+
+def test_a_prototype_stage_leaves_the_min_confidence_default_alone() -> None:
+    """`stage` moves only `min_severity`; the confidence floor is independent of it."""
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3", project={"stage": "prototype"})
+    assert cfg.min_confidence == 5
+
+
 def test_pr_context_intent_fields_default_empty() -> None:
     """Stated-intent fields (title/description/commit messages) are optional so
     existing gateways and fixtures keep working; empty intent skips the lens."""
@@ -469,7 +526,7 @@ def test_overview_sections_are_on_by_default() -> None:
 def test_high_impact_area_rejects_an_unknown_area() -> None:
     """The taxonomy is a closed set — a model inventing an area is drifted
     output, and _Strict rejects it rather than rendering an unknown heading."""
-    from lgtmaybe.core.models import HighImpactArea
+    from lgtmaybe.core.schemas import HighImpactArea
 
     with pytest.raises(ValidationError):
         HighImpactArea(area="vibes", title="t")
@@ -481,6 +538,133 @@ def test_high_impact_area_rejects_an_unknown_area() -> None:
 
 def test_high_impact_result_defaults_to_no_areas() -> None:
     """An empty answer must be expressible: "nothing qualifies" is a result."""
-    from lgtmaybe.core.models import HighImpactResult
+    from lgtmaybe.core.schemas import HighImpactResult
 
     assert HighImpactResult.model_validate({"areas": []}).areas == []
+
+
+def test_risk_config_defaults_on_with_no_core_paths() -> None:
+    """Risk of change is on for every review unless a user turns it off."""
+    from lgtmaybe.core.models import RiskConfig
+
+    cfg = ReviewConfig(provider=Provider.openai, model="gpt-4o")
+    assert cfg.risk == RiskConfig(enabled=True, core_paths=[])
+
+
+def test_risk_config_rejects_unknown_keys() -> None:
+    from lgtmaybe.core.models import RiskConfig
+
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate({"enabled": True, "thresholds": {"high": 3}})
+
+
+def test_pr_context_carries_an_optional_risk_assessment() -> None:
+    """The CLI assesses risk on the full PR and carries it past incremental scoping."""
+    from lgtmaybe.core.models import RiskAssessment, RiskReason
+
+    risk = RiskAssessment(
+        level="high",
+        reasons=[RiskReason(factor="area", key="infrastructure", level="high", text="x")],
+    )
+    ctx = PRContext(
+        diff="",
+        changed_files=[],
+        base_sha="a",
+        head_sha="b",
+        repo="o/r",
+        pr_number=1,
+        risk=risk,
+    )
+    assert PRContext.model_validate_json(ctx.model_dump_json()).risk == risk
+    assert ctx.model_copy(update={"diff": "narrowed"}).risk == risk
+
+
+# --- project profile --------------------------------------------------------------
+
+
+def test_project_profile_defaults_to_empty() -> None:
+    from lgtmaybe.core.models import ProjectProfile
+
+    cfg = ReviewConfig(provider=Provider.openai, model="gpt-4o")
+    assert cfg.project == ProjectProfile()
+    assert cfg.min_severity == Severity.low
+
+
+def test_a_prototype_raises_the_default_severity_floor() -> None:
+    cfg = ReviewConfig.model_validate(
+        {"provider": "openai", "model": "gpt-4o", "project": {"stage": "prototype"}}
+    )
+    assert cfg.min_severity == Severity.medium
+
+
+def test_an_explicit_severity_floor_beats_the_prototype_default() -> None:
+    cfg = ReviewConfig.model_validate(
+        {
+            "provider": "openai",
+            "model": "gpt-4o",
+            "min_severity": "low",
+            "project": {"stage": "prototype"},
+        }
+    )
+    assert cfg.min_severity == Severity.low
+
+
+@pytest.mark.parametrize("stage", ["production", "regulated"])
+def test_other_stages_leave_the_severity_floor_alone(stage: str) -> None:
+    cfg = ReviewConfig.model_validate(
+        {"provider": "openai", "model": "gpt-4o", "project": {"stage": stage}}
+    )
+    assert cfg.min_severity == Severity.low
+
+
+@pytest.mark.parametrize(
+    "project",
+    [{"stage": "startup"}, {"notes": "x" * 1001}, {"domain": "d" * 81}, {"tier": "gold"}],
+)
+def test_project_profile_rejects_bad_values(project: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ReviewConfig.model_validate({"provider": "openai", "model": "gpt-4o", "project": project})
+
+
+class _RefusesSchemaStamp(Exception):
+    """An exception type that rejects one of the two degradation attributes."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "lgtmaybe_schema_dropped":
+            raise AttributeError(name)
+        super().__setattr__(name, value)
+
+
+def test_a_refused_degradation_stamp_does_not_cost_the_other() -> None:
+    """Each attribute is stamped on its own, so a type that refuses one still
+    carries the other home."""
+    exc = _RefusesSchemaStamp("boom")
+    stamp_degradation(exc, schema_dropped=True, temperature_dropped=True)
+    assert not schema_dropped_on(exc)
+    assert temperature_dropped_on(exc)
+
+
+def test_model_output_schemas_live_in_core_schemas_not_models() -> None:
+    """The auxiliary passes' output envelopes are their own module (#836):
+    core.models holds how a review runs and what a forge sends, not what a
+    describe/diagram/high-impact/triage/answer call must return."""
+    import lgtmaybe.core.models as models
+    import lgtmaybe.core.schemas as schemas
+
+    moved = [
+        "AnswerResult",
+        "DescribeResult",
+        "DiagramEdge",
+        "DiagramNode",
+        "DiagramResult",
+        "DiagramStep",
+        "FileWalkthrough",
+        "HighImpactArea",
+        "HighImpactKind",
+        "HighImpactResult",
+        "TriageFileVerdict",
+        "TriageResult",
+    ]
+    for name in moved:
+        assert hasattr(schemas, name), name
+        assert not hasattr(models, name), name

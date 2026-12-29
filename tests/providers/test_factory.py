@@ -3,11 +3,43 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from lgtmaybe.core.models import Provider
-from lgtmaybe.providers.factory import build_provider, litellm_model_string, resolve_max_tokens
+from lgtmaybe.core.models import Provider, ProviderResult
+from lgtmaybe.providers.factory import (
+    _EFFORT_CAPABILITY_HOMES,
+    _effort_capability_module,
+    build_provider,
+    declared_effort_capability,
+    litellm_model_string,
+    resolve_max_tokens,
+)
+from lgtmaybe.providers.litellm_provider import LiteLLMProvider
+
+
+class _RecordingHandler(logging.Handler):
+    """Keeps every record it is handed, for a logger that does not propagate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _one_call(built: LiteLLMProvider) -> ProviderResult:
+    """One completion through *built*, answered locally: what it reports."""
+    reply = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="{}"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+    )
+    with patch("litellm.completion", return_value=reply):
+        return built.complete([{"role": "user", "content": "hi"}], "")
 
 
 class TestLiteLLMModelString:
@@ -88,19 +120,38 @@ class TestBuildProvider:
         assert provider.default_opts.get("api_base") == "https://my-resource.openai.azure.com"
         assert provider.model == "azure/gpt-4o"
 
-    def test_build_provider_azure_keyless_carries_ad_token(self) -> None:
+    def test_build_provider_azure_keyless_carries_ad_token_provider(self) -> None:
+        """Keyless azure hands litellm a token PROVIDER, called per request, so a
+        review that outlives one Entra token (~an hour) is not 401'd mid-run."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
         from lgtmaybe.providers.litellm_provider import LiteLLMProvider
+
+        def token_provider() -> str:
+            return "ad-token-xyz"
 
         provider = build_provider(
             Provider.azure,
             "gpt-4o",
             api_base="https://my-resource.openai.azure.com",
-            azure_ad_token="ad-token-xyz",
+            azure_ad_token_provider=token_provider,
         )
         assert isinstance(provider, LiteLLMProvider)
-        assert provider.default_opts.get("azure_ad_token") == "ad-token-xyz"
         assert provider.default_opts.get("api_base") == "https://my-resource.openai.azure.com"
         assert "api_key" not in provider.default_opts
+        assert "azure_ad_token" not in provider.default_opts
+
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="[]"))],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+        )
+        with patch("litellm.completion", return_value=response) as mock_completion:
+            provider.complete([{"role": "user", "content": "hi"}], model="gpt-4o")
+
+        sent = mock_completion.call_args.kwargs["azure_ad_token_provider"]
+        assert sent() == "ad-token-xyz", "litellm must get a callable that fetches per request"
+        assert "azure_ad_token" not in mock_completion.call_args.kwargs
 
     def test_build_provider_openai_compatible_carries_key_and_base(self) -> None:
         from lgtmaybe.providers.litellm_provider import LiteLLMProvider
@@ -308,35 +359,81 @@ class TestParamSupport:
         assert dropped_params(Provider.ollama, "llama2", ["num_ctx", "think"]) == []
 
 
+def _stub_effort_support(monkeypatch: pytest.MonkeyPatch, *, forwarded: bool) -> None:
+    """Pin whether litellm's openrouter route lists ``reasoning_effort``.
+
+    litellm 1.105 started listing it for every openrouter model; the declared
+    floor predates that and lists it only for mapped reasoning models. Both are
+    supported installs, so each branch is tested against a stubbed map rather
+    than whichever litellm happens to be locked.
+    """
+    import litellm
+
+    real = litellm.get_supported_openai_params
+
+    def stubbed(**kw: Any) -> list[str]:
+        listed = [name for name in (real(**kw) or []) if name != "reasoning_effort"]
+        return [*listed, "reasoning_effort"] if forwarded else listed
+
+    monkeypatch.setattr(litellm, "get_supported_openai_params", stubbed)
+
+
 class TestOpenRouterReasoning:
     """OpenRouter's native ``reasoning`` field, for models litellm's map misses."""
 
-    def test_unmapped_model_gets_the_native_reasoning_field(self) -> None:
-        """litellm only forwards ``reasoning_effort`` on openrouter for a model
-        its capability map flags reasoning-capable — which the newest models are
-        not. Those are exactly the models a reasoning budget gets set for, so the
-        budget goes out in OpenRouter's own top-level ``reasoning`` object."""
+    def test_unmapped_model_gets_the_native_reasoning_field(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Before 1.105, litellm only forwards ``reasoning_effort`` on openrouter
+        for a model its capability map flags reasoning-capable — which the newest
+        models are not. Those are exactly the models a reasoning budget gets set
+        for, so the budget goes out in OpenRouter's own top-level ``reasoning``
+        object."""
+        _stub_effort_support(monkeypatch, forwarded=False)
         built = build_provider(Provider.openrouter, "vendor/unmapped-model", reasoning_effort="low")
 
         assert built.default_opts["extra_body"] == {"reasoning": {"effort": "low"}}
         assert "reasoning_effort" not in built.default_opts
+
+    @pytest.mark.parametrize("forwarded", [False, True], ids=["dropped", "forwarded"])
+    def test_max_always_goes_in_the_native_field(
+        self, forwarded: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """litellm rewrites a flat `max` to `xhigh` on this route, a level some
+        models refuse, so `max` never goes out as the flat param."""
+        _stub_effort_support(monkeypatch, forwarded=forwarded)
+        built = build_provider(Provider.openrouter, "vendor/unmapped-model", reasoning_effort="max")
+
+        assert built.default_opts["extra_body"] == {"reasoning": {"effort": "max"}}
+        assert "reasoning_effort" not in built.default_opts
+
+    def test_max_survives_litellms_own_mapping(self) -> None:
+        """Against the installed litellm, with nothing stubbed."""
+        import litellm
+
+        built = build_provider(Provider.openrouter, "vendor/unmapped-model", reasoning_effort="max")
+        sent = {
+            name: built.default_opts[name]
+            for name in ("reasoning_effort", "extra_body")
+            if name in built.default_opts
+        }
+        outbound = litellm.get_optional_params(
+            model="vendor/unmapped-model",
+            custom_llm_provider="openrouter",
+            drop_params=True,
+            **sent,
+        )
+
+        assert outbound["extra_body"]["reasoning"] == {"effort": "max"}
+        assert "reasoning_effort" not in outbound
 
     def test_a_natively_forwarded_model_is_left_alone(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """OpenRouter rejects a request carrying BOTH fields with ``400 Only one
         of "reasoning" and "reasoning_effort" may be provided`` — so when litellm
-        will forward the flat param itself, nothing may be injected beside it.
-        The capability map is stubbed here so the guarantee does not depend on a
-        particular model staying in litellm's map across a dependency bump."""
-        import litellm
-
-        real = litellm.get_supported_openai_params
-        monkeypatch.setattr(
-            litellm,
-            "get_supported_openai_params",
-            lambda **kw: [*(real(**kw) or []), "reasoning_effort"],
-        )
+        will forward the flat param itself, nothing may be injected beside it."""
+        _stub_effort_support(monkeypatch, forwarded=True)
         built = build_provider(
             Provider.openrouter, "vendor/reasoning-model", reasoning_effort="low"
         )
@@ -344,27 +441,36 @@ class TestOpenRouterReasoning:
         assert built.default_opts.get("reasoning_effort") == "low"
         assert "extra_body" not in built.default_opts
 
+    @pytest.mark.parametrize("forwarded", [False, True], ids=["dropped", "forwarded"])
     def test_a_value_with_no_native_equivalent_is_reported_not_translated(
-        self, caplog: pytest.LogCaptureFixture
+        self, forwarded: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         """``default`` is in litellm's normalised set but not in OpenRouter's
         ``reasoning.effort`` enum (none/minimal/low/medium/high/xhigh). Sending a
-        nearby value instead would quietly buy a budget nobody asked for."""
+        nearby value instead would quietly buy a budget nobody asked for, and
+        sending it as-is (what litellm does once it forwards the flat param)
+        sends a value the route does not define. Either way it is withheld and
+        named."""
+        _stub_effort_support(monkeypatch, forwarded=forwarded)
         with caplog.at_level(logging.WARNING, logger="lgtmaybe.providers.factory"):
             built = build_provider(
                 Provider.openrouter, "vendor/unmapped-model", reasoning_effort="default"
             )
 
         assert "extra_body" not in built.default_opts
+        assert "reasoning_effort" not in built.default_opts
         assert any("reasoning_effort" in str(record.__dict__) for record in caplog.records)
 
-    def test_the_native_field_survives_litellms_own_transformation(self) -> None:
+    def test_the_native_field_survives_litellms_own_transformation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """One layer past our own kwargs: litellm's openrouter transformation
         assigns its own `extra_body` (for `transforms`/`models`/`route`), so a
         bump that made that assignment clobber rather than merge would put us
         back where we started — a budget that looks sent and never leaves."""
         import litellm
 
+        _stub_effort_support(monkeypatch, forwarded=False)
         built = build_provider(Provider.openrouter, "vendor/unmapped-model", reasoning_effort="low")
         outbound = litellm.get_optional_params(
             model="vendor/unmapped-model",
@@ -524,35 +630,154 @@ class TestOutputCeiling:
         assert "max_tokens" not in provider.default_opts
 
 
-def test_build_provider_tells_the_adapter_whether_the_route_takes_an_effort() -> None:
-    """The capability answer lives in the factory — it holds the Provider enum and
-    the raw model name that `dropped_params` needs, and the adapter holds neither.
+def test_an_explicitly_unsupported_effort_disables_the_retry() -> None:
+    with patch("litellm.get_supported_openai_params", return_value=["temperature"]):
+        provider = build_provider(Provider.openai, "no-such-model-xyz", api_key="k")
 
-    Fails OPEN: only a map that POSITIVELY omits the param marks a route
-    incapable, because litellm's map does not know the newest models."""
-    from lgtmaybe.providers import factory as factory_mod
-
-    seen: dict[str, object] = {}
-
-    def fake_dropped(_provider: object, _model: str, params: object) -> list[str]:
-        seen["params"] = list(params)  # type: ignore[arg-type]
-        return ["reasoning_effort"]
-
-    original = factory_mod.dropped_params
-    factory_mod.dropped_params = fake_dropped  # type: ignore[assignment]
-    try:
-        provider = build_provider(Provider.openai, "gpt-5.5", api_key="k")
-    finally:
-        factory_mod.dropped_params = original  # type: ignore[assignment]
-
-    assert "reasoning_effort" in seen["params"]  # type: ignore[operator]
-    assert provider._effort_override_supported is False
+    assert provider.lower_reasoning_effort() is None
 
 
 def test_build_provider_defaults_to_capable_when_the_map_is_silent() -> None:
-    provider = build_provider(Provider.openai, "gpt-5.5", api_key="k")
+    with patch("litellm.get_supported_openai_params", side_effect=ValueError("unknown route")):
+        provider = build_provider(Provider.openai, "no-such-model-xyz", api_key="k")
 
-    assert provider._effort_override_supported is True
+    assert provider.lower_reasoning_effort() == {"reasoning_effort": "low"}
+
+
+class TestDeclaredEffortCapability:
+    """Which efforts litellm's map says a model takes, and its default — read
+    once in the factory, which holds the route prefix the map keys on."""
+
+    def test_flags_resolve_to_the_accepted_set(self) -> None:
+        levels, default = declared_effort_capability(Provider.openai, "gpt-5.5")
+
+        assert levels is not None
+        assert "minimal" not in levels
+        assert {"none", "low", "medium", "high"} <= levels
+        assert default is None
+
+    def test_the_default_is_read_alongside(self) -> None:
+        levels, default = declared_effort_capability(Provider.openai, "gpt-5.1")
+
+        assert default == "none"
+        assert levels is not None and "none" in levels
+
+    def test_a_prefixed_entry_is_found_under_its_route(self) -> None:
+        levels, _ = declared_effort_capability(Provider.azure, "gpt-5")
+
+        assert levels is not None and "none" not in levels
+
+    def test_an_unknown_model_declares_nothing(self) -> None:
+        assert declared_effort_capability(Provider.openai, "no-such-model-xyz") == (None, None)
+
+    def test_a_mapped_model_with_no_effort_metadata_declares_nothing(self) -> None:
+        """Most of the map omits `supports_reasoning` rather than setting it
+        false; reading that silence as "accepts nothing" would take the lever
+        away from exactly the models the map has not caught up with."""
+        assert declared_effort_capability(Provider.openai, "gpt-4o") == (None, None)
+
+    def test_a_resolver_failure_declares_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        capability = _effort_capability_module()
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("internal API moved")
+
+        monkeypatch.setattr(capability, "resolve_supported_reasoning_efforts", boom)
+        monkeypatch.setattr(capability, "declared_reasoning_efforts", boom)
+
+        assert declared_effort_capability(Provider.openai, "gpt-5.5") == (None, None)
+
+    def test_a_missing_resolver_module_declares_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+
+        for home in _EFFORT_CAPABILITY_HOMES:
+            monkeypatch.setitem(sys.modules, home, None)
+
+        assert declared_effort_capability(Provider.openai, "gpt-5.5") == (None, None)
+
+    @pytest.mark.parametrize("home", _EFFORT_CAPABILITY_HOMES)
+    def test_the_resolver_is_found_at_either_home(
+        self, monkeypatch: pytest.MonkeyPatch, home: str
+    ) -> None:
+        """litellm 1.109 moved the resolver out of `router_utils`. The floor in
+        `pyproject.toml` still admits releases that keep it there, so the lookup
+        must answer from whichever home the installed litellm has."""
+        import sys
+
+        resolver = _effort_capability_module()
+        for other in _EFFORT_CAPABILITY_HOMES:
+            monkeypatch.setitem(sys.modules, other, resolver if other == home else None)
+
+        levels, _ = declared_effort_capability(Provider.openai, "gpt-5.5")
+
+        assert levels is not None and "minimal" not in levels
+
+
+class TestBuildProviderStepsWithinTheDeclaredSet:
+    @pytest.mark.parametrize("model", ["mistralai/mistral-5-flash", "mistralai/mistral-5-nano"])
+    def test_mistral_max_steps_to_high_without_metadata(self, model: str) -> None:
+        with patch.dict("litellm.model_cost", clear=True):
+            provider = build_provider(Provider.openrouter, model, reasoning_effort="max")
+
+        assert provider.lower_reasoning_effort() == {
+            "extra_body": {"reasoning": {"effort": "high"}}
+        }
+
+    def test_a_model_without_minimal_steps_from_low_to_off(self) -> None:
+        provider = build_provider(Provider.openai, "gpt-5.5", api_key="k", reasoning_effort="low")
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "none"}
+
+    def test_a_model_without_off_gets_no_switch(self) -> None:
+        provider = build_provider(
+            Provider.azure, "gpt-5", api_key="k", api_base="https://x", reasoning_effort="low"
+        )
+
+        assert provider.disable_reasoning() is None
+
+    def test_a_default_already_at_the_bottom_steps_nowhere(self) -> None:
+        provider = build_provider(Provider.openai, "gpt-5.1", api_key="k")
+
+        assert provider.lower_reasoning_effort() is None
+
+    def test_an_unknown_model_keeps_todays_ladder(self) -> None:
+        provider = build_provider(
+            Provider.openai, "no-such-model-xyz", api_key="k", reasoning_effort="low"
+        )
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "minimal"}
+        assert provider.disable_reasoning() == {"reasoning_effort": "none"}
+
+    def test_a_resolver_failure_keeps_todays_ladder(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        capability = _effort_capability_module()
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("internal API moved")
+
+        monkeypatch.setattr(capability, "resolve_supported_reasoning_efforts", boom)
+        monkeypatch.setattr(capability, "declared_reasoning_efforts", boom)
+        provider = build_provider(Provider.openai, "gpt-5.5", api_key="k", reasoning_effort="low")
+
+        assert provider.lower_reasoning_effort() == {"reasoning_effort": "minimal"}
+
+    def test_healthy_request_opts_are_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The capability set steers the retry only: the opts every healthy call
+        is sent with are byte-identical whether the map declared it or not."""
+        capability = _effort_capability_module()
+
+        declared = build_provider(Provider.openai, "gpt-5.5", api_key="k", reasoning_effort="low")
+
+        def boom(*_a: object, **_k: object) -> None:
+            raise RuntimeError("internal API moved")
+
+        monkeypatch.setattr(capability, "declared_reasoning_efforts", boom)
+        silent = build_provider(Provider.openai, "gpt-5.5", api_key="k", reasoning_effort="low")
+
+        assert declared._effort_levels is not None
+        assert silent._effort_levels is None
+        assert declared.default_opts == silent.default_opts
 
 
 class TestClaudeThinkingSampling:
@@ -576,6 +801,33 @@ class TestClaudeThinkingSampling:
         assert built.default_opts["reasoning_effort"] == "medium"
         assert any("temperature" in record.getMessage() for record in caplog.records)
 
+    @pytest.mark.parametrize(
+        ("provider", "model"),
+        [
+            (Provider.anthropic, "claude-sonnet-4-5"),
+            (Provider.bedrock, "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            (Provider.vertex, "claude-sonnet-4-5"),
+        ],
+    )
+    def test_a_withheld_temperature_is_disclosed_as_dropped(
+        self, provider: Provider, model: str
+    ) -> None:
+        """The withhold used to be an INFO log only: no call reported the
+        temperature dropped, so the engine's "temperature not sent" summary
+        segment never appeared — while the same loss on Bedrock (the model
+        rejecting the param, then a re-send without it) was disclosed. The
+        factory records the drop through the adapter's own mechanism, so both
+        losses ride the same per-call channel. Every Claude route (native,
+        Bedrock, Vertex) seeds the record."""
+        built = build_provider(
+            provider,
+            model,
+            api_key="k",
+            reasoning_effort="medium",
+            temperature=0.0,
+        )
+        assert _one_call(built).temperature_dropped
+
     def test_effort_none_keeps_temperature(self) -> None:
         """`none` disables thinking, and a non-thinking request takes a temperature."""
         built = build_provider(
@@ -592,6 +844,12 @@ class TestClaudeThinkingSampling:
             Provider.anthropic, "claude-sonnet-4-5", api_key="k", temperature=0.0
         )
         assert built.default_opts["temperature"] == 0.0
+
+    def test_a_kept_temperature_is_not_marked_dropped(self) -> None:
+        built = build_provider(
+            Provider.anthropic, "claude-sonnet-4-5", api_key="k", temperature=0.0
+        )
+        assert not _one_call(built).temperature_dropped
 
     @pytest.mark.parametrize(
         ("provider", "model"),
@@ -643,6 +901,36 @@ class TestInputBudget:
         built = build_provider(Provider.ollama, "qwen3:8b", num_ctx=8192, max_tokens=1024)
         assert built.input_budget() == 8192 - 1024
 
+    @pytest.mark.parametrize("num_ctx", [8192, 16384])
+    def test_a_window_the_output_ceiling_fills_still_gets_a_budget(self, num_ctx: int) -> None:
+        """The default 16,384-token ceiling leaves nothing of an 8k or 16k
+        window. Answering None there reads as "no opinion", and the engine keeps
+        its 100k default — 100k-token batches into an 8k window. A small window
+        is the case the fit exists for, so it still gets a positive cap.
+
+        The provider logger does not propagate to root (caplog only saw it when
+        an earlier test had touched it), so a handler is attached directly.
+        """
+        from lgtmaybe.providers import litellm_provider
+
+        built = build_provider(Provider.ollama, "qwen3:8b", num_ctx=num_ctx)
+        assert built.default_opts["max_tokens"] >= num_ctx
+
+        handler = _RecordingHandler()
+        records = handler.records
+        litellm_provider._log.addHandler(handler)
+        try:
+            budget = built.input_budget()
+        finally:
+            litellm_provider._log.removeHandler(handler)
+
+        assert budget is not None
+        assert 0 < budget <= num_ctx
+        warning = next(r for r in records if "max_tokens" in r.getMessage())
+        # The numbers ride as fields JsonFormatter writes onto the line.
+        assert warning.__dict__["max_tokens"] == built.default_opts["max_tokens"]
+        assert warning.__dict__["window"] == num_ctx
+
     def test_hosted_budget_comes_from_the_model_map(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import litellm
 
@@ -661,7 +949,7 @@ class TestInputBudget:
     def test_an_unmapped_model_has_no_opinion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import litellm
 
-        def unmapped(model: str) -> dict:
+        def unmapped(model: str) -> dict[str, Any]:
             raise ValueError("This model isn't mapped yet")
 
         monkeypatch.setattr(litellm, "get_model_info", unmapped)
@@ -676,3 +964,133 @@ class TestInputBudget:
         monkeypatch.setattr(litellm, "get_model_info", lambda model: {"max_input_tokens": None})
         built = build_provider(Provider.openai, "gpt-5", api_key="k")
         assert built.input_budget() is None
+
+
+def _models_called(provider: Any, *models: str) -> tuple[list[str], list[str | None]]:
+    """The model litellm received for each ``complete(model=...)``, and the
+    model each ``ProviderResult`` reports."""
+    seen: list[str] = []
+
+    def side_effect(*_args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["model"])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=10),
+        )
+
+    with patch("litellm.completion", side_effect=side_effect):
+        reported = [
+            provider.complete([{"role": "user", "content": "a"}], model=m).model for m in models
+        ]
+    return seen, reported
+
+
+class TestCallerNamedModelSlots:
+    """One factory-built provider serves the triage, review and reflect slots,
+    and each caller names its slot's model on ``complete``. The factory pins the
+    resolved primary string, so a named model that differs from the primary has
+    to be routed the same way and actually called — swapped back for the
+    primary, ``reflect_model`` and ``triage_model`` were silently inert."""
+
+    def test_a_reflect_or_triage_model_reaches_litellm_on_the_primary_s_route(self) -> None:
+        provider = build_provider(Provider.anthropic, "claude-opus-4-1", api_key="sk-test")
+
+        seen, reported = _models_called(provider, "claude-haiku-4-5", "claude-sonnet-4-5")
+
+        assert seen == ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"]
+        assert reported == seen, "the result must name the model actually called"
+
+    def test_the_primary_or_no_model_keeps_the_resolved_primary(self) -> None:
+        provider = build_provider(Provider.ollama, "qwen3:27b")
+
+        seen, reported = _models_called(provider, "qwen3:27b", "")
+
+        assert seen == ["ollama_chat/qwen3:27b", "ollama_chat/qwen3:27b"]
+        assert reported == seen
+
+
+class TestCredentialsNeverReachALogLine:
+    """``core/logging`` redacts registered values; the factory is where keys arrive."""
+
+    @staticmethod
+    def _logged(text: str) -> str:
+        from lgtmaybe.core.logging import JsonFormatter
+
+        return JsonFormatter().format(logging.makeLogRecord({"msg": text}))
+
+    def test_the_api_key_is_redacted(self) -> None:
+        build_provider(Provider.openai, "gpt-4o", api_key="sk-live-0123456789abcdef")
+
+        assert "sk-live-0123456789abcdef" not in self._logged("sent sk-live-0123456789abcdef")
+
+    def test_each_refreshed_azure_ad_token_is_redacted(self) -> None:
+        tokens = iter(["eyJfirst", "eyJsecond"])
+        built = build_provider(
+            Provider.azure,
+            "gpt-4o",
+            api_base="https://x.openai.azure.com",
+            azure_ad_token_provider=lambda: next(tokens),
+        )
+        fetch = built.default_opts["azure_ad_token_provider"]
+
+        assert (fetch(), fetch()) == ("eyJfirst", "eyJsecond")
+        logged = self._logged("bearer eyJfirst then eyJsecond")
+        assert "eyJfirst" not in logged
+        assert "eyJsecond" not in logged
+
+    def test_the_keyless_placeholder_is_not_a_secret(self) -> None:
+        from lgtmaybe.providers.factory import OPENAI_COMPATIBLE_PLACEHOLDER_KEY as placeholder
+
+        build_provider(Provider.openai_compatible, "m", api_base="http://x", api_key=placeholder)
+
+        assert placeholder in self._logged(f"key {placeholder}")
+
+
+class TestRaisedOutputCeiling:
+    """The one higher ceiling a reasoning-bound cut may be retried at, offered
+    only where the ceiling that cut it was lgtmaybe's own default."""
+
+    @pytest.mark.parametrize("provider", [Provider.openai_compatible, Provider.openrouter])
+    def test_the_default_ceiling_can_be_raised_once(self, provider: Provider) -> None:
+        built = build_provider(provider, "m", api_key="k", api_base="http://x/v1")
+
+        offer = built.raise_output_ceiling()
+
+        assert offer is not None
+        default, raised = offer
+        assert default == built.default_opts["max_tokens"]
+        assert raised["max_tokens"] == 3 * default
+
+    @pytest.mark.parametrize("configured", [0, 8192, 16384])
+    def test_a_configured_ceiling_is_left_alone(self, configured: int) -> None:
+        built = build_provider(Provider.openrouter, "m", api_key="k", max_tokens=configured)
+
+        assert built.raise_output_ceiling() is None
+
+    @pytest.mark.parametrize("provider", [Provider.ollama, Provider.openai])
+    def test_other_routes_have_nothing_to_raise(self, provider: Provider) -> None:
+        assert build_provider(provider, "m", api_key="k").raise_output_ceiling() is None
+
+    def test_a_refused_raise_never_reaches_the_fallback_model(self) -> None:
+        """The engine still has cheaper steps on the user's own model, so a
+        limit the endpoint refuses must come straight back to it."""
+        import litellm
+
+        built = build_provider(Provider.openrouter, "m", api_key="k", fallback_model="backup")
+        sent: list[tuple[str, int]] = []
+
+        def refuse(**kwargs: Any) -> Any:
+            sent.append((kwargs["model"], kwargs["max_tokens"]))
+            raise litellm.BadRequestError(
+                message="max_tokens is too large", model=kwargs["model"], llm_provider="openrouter"
+            )
+
+        with (
+            patch("litellm.completion", side_effect=refuse),
+            pytest.raises(litellm.BadRequestError),
+        ):
+            offer = built.raise_output_ceiling()
+            assert offer is not None
+            built.complete([{"role": "user", "content": "hi"}], "m", **offer[1])
+
+        assert sent == [("openrouter/m", 49152)]

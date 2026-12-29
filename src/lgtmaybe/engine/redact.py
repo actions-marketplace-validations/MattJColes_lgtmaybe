@@ -19,8 +19,8 @@ _SIMPLE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     # OpenAI keys: sk- followed by at least 20 word chars
     re.compile(r"sk-[A-Za-z0-9\-_]{20,}"),
-    # GitHub tokens: ghp_, gho_, ghs_, ghr_, ght_ followed by at least 20 word chars
-    re.compile(r"gh[poshrt]_[A-Za-z0-9]{20,}"),
+    # GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_, ght_ followed by at least 20 word chars
+    re.compile(r"gh[pousrt]_[A-Za-z0-9]{20,}"),
     # GitHub fine-grained PATs: github_pat_ followed by base62/underscore
     re.compile(r"github_pat_[A-Za-z0-9_]{22,}"),
     # Slack tokens: xoxb-/xoxp-/xoxa-/xoxr-/xoxs- bot/user/app tokens
@@ -42,6 +42,8 @@ _SIMPLE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"npm_[A-Za-z0-9]{36,}"),
     # PyPI API tokens: pypi- followed by a long base64 macaroon.
     re.compile(r"pypi-[A-Za-z0-9_-]{16,}"),
+    # GitLab PATs: glpat- followed by base62/underscore (GitLab is a forge we read).
+    re.compile(r"glpat-[A-Za-z0-9_\-]{20,}"),
 ]
 
 # PEM private-key blocks (RSA/EC/OPENSSH/generic) — the one multi-line pattern,
@@ -49,10 +51,39 @@ _SIMPLE_PATTERNS: list[re.Pattern[str]] = [
 # preserving: hunk expansion and diff hunk headers index into the redacted text
 # by line number, so collapsing an N-line block into one placeholder desyncs
 # (and can crash) everything downstream that counts lines.
+#
+# The body is matched line by line: each line is an optional diff marker and
+# indent, then one unbroken base64 run or a `Proc-Type:`/`DEK-Info:` header with
+# a value of the real shape. A character class over the whole body admitted
+# letters and spaces, so fake markers could still hide ordinary code
+# (`import os`) from the reviewer; taking any text after a header name did the
+# same for a command on a `Proc-Type:` line; and an unbounded `.*?` rescanned to
+# end of text from every unterminated header. Base64 only carries `=` at its end
+# (padding) or its start (a split pad, an armour checksum), so `DEBUG=True` is
+# not a key line. A bare word alone on a line still counts, because the last
+# line of a real key can be that short. Lines may be split by line ends (a lone
+# `\r` included), JSON/YAML-escaped `\n`, or (one-line keys in env files) a space between long
+# base64 runs, or between the BEGIN marker and one: a space after a short word
+# separates a command from its argument. Atomic groups keep every step linear on
+# attacker input.
+_PEM_KIND = r"(?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?"
+_PEM_SEP = (
+    r"(?:(?>[ \t]*)(?:\r\n|\r(?!\n)|\n|(?:\\r)?\\n)"
+    r"|(?:(?<=[A-Za-z0-9+/=]{16})|(?<=-----))(?>[ \t]+)(?=[A-Za-z0-9+/=]{16}))"
+)
+_PEM_INDENT = r"(?>[ \t]*)(?:[+-](?>[ \t]*))?"
+_PEM_HEADER = (
+    r"Proc-Type:[ \t]*[0-9],[ \t]*[A-Z-]+"
+    # Ciphers without an IV carry the algorithm name alone.
+    r"|DEK-Info:[ \t]*[A-Za-z0-9-]+(?:[ \t]*,[ \t]*[0-9A-Fa-f]+)?"
+)
+_PEM_BASE64 = r"(?>=?[A-Za-z0-9+/]*={0,2})"  # may be empty: blank lines are allowed
+# Atomic: a `+` reads as a diff marker or as base64, and both end in the same place.
+_PEM_LINE = rf"(?>{_PEM_INDENT}(?:{_PEM_HEADER}|{_PEM_BASE64}))"
 _PEM_PATTERN = re.compile(
-    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
-    r".*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----",
-    re.DOTALL,
+    rf"-----BEGIN {_PEM_KIND}PRIVATE KEY-----"
+    rf"(?:{_PEM_SEP}{_PEM_LINE})*?(?:{_PEM_SEP})?{_PEM_INDENT}"
+    rf"-----END {_PEM_KIND}PRIVATE KEY-----"
 )
 
 
@@ -61,26 +92,96 @@ def _replace_pem(m: re.Match[str]) -> str:
     return "\n".join([REDACTED_PLACEHOLDER] * (m.group(0).count("\n") + 1))
 
 
+def _replace_value(m: re.Match[str]) -> str:
+    """Replace only the captured ``secret`` group, preserving the key name / scheme.
+
+    A match without the group only moves the scan on, so its text is kept.
+    """
+    full = m.group(0)
+    if m.group("secret") is None:
+        return full
+    start = m.start("secret") - m.start()
+    end = m.end("secret") - m.start()
+    return full[:start] + REDACTED_PLACEHOLDER + full[end:]
+
+
 # Capturing-group patterns — only the named ``secret`` group is replaced, so the
 # surrounding key name / scheme stays readable in the diff.
+#
+# Shared key tail: an optional closing quote and dict-subscript bracket, then
+# whitespace and the `=`/`:` separator. `==` is accepted too, so a spaced
+# comparison against a literal (`password == "hunter2"`) redacts exactly like
+# an assignment instead of leaking past the first `=`.
+#
+# The value sits on the same line, indented on the next one, as in YAML, or
+# opening with a quote on a later line, as JSON allows. Nothing else may start in the first
+# column: in a diff that is the next line's marker or the next file's header, and
+# replacing either hides code from the review. Nor does it follow a lone `\r`,
+# which Python reads as a line end.
+_VALUE_GAP = r"""[^\S\r\n]*(?:\r?\n(?:[ \t]+|(?:[^\S\r\n]*\r?\n)*[ \t]*(?=["'])))?"""
+_KEY_TAIL = r"[\"']?\]?\s*(?:==|[:=])" + _VALUE_GAP
+
+# An unquoted value is one run of characters up to `;`, a quote, whitespace or
+# the end of the text.
+_UNQUOTED_KEY = r"(?:password|passwd|pwd)"
+_RUN_END = r"(?![^\s;\"'])"
+
 _VALUE_PATTERNS: list[re.Pattern[str]] = [
-    # Generic high-entropy assignments: api_key = "..." or token = "..." (value ≥ 16 chars)
+    # Generic high-entropy assignments: api_key = "..." or token = "..." (value ≥ 16 chars).
+    # Keys may be dict-subscripted, so an optional closing quote and bracket sit
+    # between the key name and the `=`: headers["X-Api-Key"] = "...".
     re.compile(
         r"(?i)(?:api[_\-]?key|api[_\-]?secret|secret[_\-]?access[_\-]?key|"
-        r"session[_\-]?token|access[_\-]?token|secret[_\-]?key|token)"
-        r'\s*[=:]\s*["\']?(?P<secret>[A-Za-z0-9\-_/+=]{16,})["\']?'
+        r"session[_\-]?token|access[_\-]?token|secret[_\-]?key|"
+        r"client[_\-]?secret|private[_\-]?key|token|secret)"
+        + _KEY_TAIL
+        + r"[\"']?(?P<secret>[A-Za-z0-9\-_/+=]{16,})[\"']?"
     ),
     # Quoted password / passphrase literals: password = "hunter2" (value ≥ 4 chars).
-    # Quotes required so we don't swallow prose like "password reset".
+    # Quotes required so we don't swallow prose like "password reset"; the key may
+    # be quoted too (JSON), or dict-subscripted (headers["X-Password"]). The value
+    # never crosses a line end: an unterminated quote must not swallow the following
+    # diff lines up to the next quote. An escaped quote is part of the value, not
+    # its end, or the tail would leak.
     re.compile(
-        r"(?i)(?:password|passwd|passphrase|pwd)\s*[=:]\s*"
-        r"(?P<q>[\"'])(?P<secret>[^\"']{4,})(?P=q)"
+        r"(?i)(?:password|passwd|passphrase|pwd)"
+        + _KEY_TAIL
+        + r"(?P<q>[\"'])(?P<secret>(?:[^\"'\r\n\\]|\\[^\r\n]){4,})(?P=q)"
+    ),
+    # Unquoted connection-string passwords: Server=db;Password=hunter2;User ID=sa
+    # (ADO.NET / JDBC). The value is bare and ends at `;`, a quote, whitespace or
+    # line end. Parens and brackets may appear inside the value, but it must not
+    # END with one: calls (`password = get_password()`) and subscript copies
+    # (`password = payload["password"]`) do, and are ordinary code, while a
+    # literal like `Password=Tr0ub(4)dor;` still scrubs. Identifier copies
+    # (`x.password = user.password;`, `password = hashed_password`) are also
+    # ordinary code, so the guard below skips only reference-shaped values: the
+    # whole value is identifier-like and `password`/`passwd`/`pwd` sits in it as
+    # its own dot/underscore component. A literal that merely embeds the word
+    # (`Password=hunter2password;`) has no such separator and still redacts.
+    #
+    # The second branch keeps the scan linear. A run that yields no value is
+    # consumed whole, or every key inside it (`pwd=pwd=…)`) would read to its end
+    # again. It stops short of a key that closes the run, because that key's value
+    # comes after it (`pwd=user.password = hunter2`).
+    re.compile(
+        rf"(?i){_UNQUOTED_KEY}{_KEY_TAIL}"
+        # The guard: an identifier-like run with the key name as a component.
+        rf"(?!(?=[A-Za-z0-9_.]*+{_RUN_END})"
+        rf"(?:[A-Za-z0-9_.]*[._])?{_UNQUOTED_KEY}(?![^._\s;\"']))"
+        r"(?P<secret>[^\s;\"\']{3,}[^\s;\"\'()\[\]])(?=[;\"'\s]|$)"
+        rf"|{_UNQUOTED_KEY}{_KEY_TAIL}"
+        rf"[^\s;\"']*?(?=(?:{_UNQUOTED_KEY}\]?(?:==|[:=])?)?{_RUN_END})"
     ),
     # Authorization headers carrying a Bearer/Basic credential. Tolerates a quoted
-    # key and a quoted value, e.g. JSON `"Authorization": "Bearer <token>"`.
+    # key and a quoted value, e.g. JSON `"Authorization": "Bearer <token>"`, or a
+    # dict subscript: headers["Authorization"] = "Bearer ...".
     re.compile(
-        r"(?i)[\"']?authorization[\"']?\s*[=:]\s*[\"']?(?:bearer|basic)\s+"
-        r"(?P<secret>[A-Za-z0-9\-._~+/=]{16,})"
+        r"(?i)[\"']?authorization"
+        + _KEY_TAIL
+        + r"[\"']?(?:bearer|basic)(?=\s)"
+        + _VALUE_GAP
+        + r"(?P<secret>[A-Za-z0-9\-._~+/=]{16,})"
     ),
     # Credentials embedded in connection-string URLs: scheme://user:secret@host.
     # The scheme length is bounded (schemes are short) so the leading character
@@ -89,16 +190,12 @@ _VALUE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(?i)[a-z][a-z0-9+.\-]{0,31}://[^:/?#\s]+:(?P<secret>[^@/?#\s]{4,})@"),
     # Azure storage / Cosmos connection strings: ...;AccountKey=<base64>;...
     # Only the key value is scrubbed; AccountName/EndpointSuffix stay readable.
-    re.compile(r"(?i)(?:Account|Shared(?:Access)?)Key\s*=\s*(?P<secret>[A-Za-z0-9/+]{32,}={0,2})"),
+    re.compile(
+        r"(?i)(?:Account|Shared(?:Access)?)Key\s*="
+        + _VALUE_GAP
+        + r"(?P<secret>[A-Za-z0-9/+]{32,}={0,2})"
+    ),
 ]
-
-
-def _replace_value(m: re.Match[str]) -> str:
-    """Replace only the captured ``secret`` group, preserving the key name / scheme."""
-    full = m.group(0)
-    start = m.start("secret") - m.start()
-    end = m.end("secret") - m.start()
-    return full[:start] + REDACTED_PLACEHOLDER + full[end:]
 
 
 @lru_cache(maxsize=128)

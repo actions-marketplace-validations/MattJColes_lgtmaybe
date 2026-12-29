@@ -12,23 +12,97 @@ finding rules — all biased to never silently drop a real finding.
 After merge/dedupe the provider SHALL audit its own findings and drop the ones
 it marks low-confidence, including cross-file false positives whose validity
 hinges on unshown code — while gap findings (performance, complexity, intent,
-spec) stay valid. A missing-test/doc finding SHALL keep that protection only
-when the test or doc file is shown or retrieved; otherwise it is an absence
-claim about unshown code like any other. An unparseable audit keeps everything.
+spec) stay valid. Missing-test/doc and architecture findings SHALL keep that
+protection only when what they rely on is shown; otherwise they are claims
+about unshown code like any other. An unparseable audit keeps everything.
 <!-- anchor: quality.reflect -->
 
 #### Scenario: reflection output can't be parsed
 - **WHEN** the audit reply fails to parse
 - **THEN** every finding is kept — a broken audit never silently drops findings
 
+#### Scenario: a lockfile finding backed by a scanner hint
+- **WHEN** a finding sits on a lockfile the diff never shows and a scanner hint backs it
+- **THEN** the audit gets that hint, redacted and wrapped, as its evidence; with
+  no such finding the audit prompt is byte-identical
+
 #### Scenario: the test a finding calls absent lives in an untouched file
 - **WHEN** a finding says the change adds no test and no test file is in front of the auditor
 - **THEN** the carve-out does not protect it — it is judged as a cross-file absence claim
+
+#### Scenario: related tests are in front of the auditor
+- **WHEN** `related_tests` found tests of the changed functions and a tests finding is audited
+- **THEN** the audit gets that block as evidence; with no tests finding it adds zero bytes
+
+#### Scenario: a finding flags a weak test the diff adds or weakens
+- **WHEN** a finding says an added test covers only the success case, only checks that the code ran, or calls a private helper, or the diff loosens, skips or deletes a test
+- **THEN** it is judged on both sides of the diff, never as an absence claim or predicted failure; a rename, move or deletion with its code is dropped
 
 #### Scenario: the lens fan-out overruns a whole-review ceiling
 - **WHEN** lens calls pass `max_review_seconds` or `max_review_tokens`
 - **THEN** the audit still runs, because a review that overran still needs
   pruning; only a termination signal skips it
+
+#### Scenario: a large diff exhausts the reflection grounding budget
+- **WHEN** reflection defers a finding and the full PR diff leaves no room for fetched code
+- **THEN** the recheck retains patches for deferred findings and requested files, excluding unrelated patches so retrieved evidence reaches the auditor
+
+### Requirement: A spec finding is audited against the specification
+
+Spec findings SHALL be audited in their own call, which shows the committed
+specification and any linked issues, redacted and wrapped. No other audit
+carries them: others may write that text, and it must not sway other verdicts.
+<!-- anchor: quality.reflect-spec -->
+
+#### Scenario: a spec finding is audited
+- **WHEN** a finding says the diff falls short of a committed requirement
+- **THEN** the audit prompt holds that requirement and names the changed files the diff leaves out
+
+#### Scenario: a spec finding reports a defect the specification never mentions
+- **WHEN** the spec lens's copy of a missing authorization check is the one dedupe kept
+- **THEN** it is judged on the code, not dropped for lacking a requirement
+
+#### Scenario: no spec finding is audited
+- **WHEN** a spec matched but no finding is a spec finding
+- **THEN** one audit runs, byte-identical to one without a spec
+
+### Requirement: The auditor sees the code around each finding
+
+The audit SHALL show a flagged file whole when it is small, when a finding's
+line cannot be trusted (unanchored, base side, past the end), or when it is a
+test or doc file that fits; otherwise it SHALL show numbered excerpts (the
+opening lines and each finding's enclosing definition, or a window at module
+level) and an outline of the file's other definitions. Only whole files count
+as grounded, so a deferral can still fetch a partly shown one.
+<!-- anchor: quality.reflect-grounding -->
+
+#### Scenario: a finding in the middle of a file far over budget
+- **WHEN** a mid-file finding's file does not fit the grounding budget
+- **THEN** its enclosing function is shown under its real line numbers, not lost to a head-and-tail cut
+
+#### Scenario: a secret straddles an excerpt boundary
+- **WHEN** a PEM block starts inside the shown span and ends outside it
+- **THEN** it is still redacted, because the whole file is redacted before slicing
+
+#### Scenario: a recheck shows the fetched code beside the flagged file
+- **WHEN** a deferral fetched code and the flagged files would fill the grounding budget
+- **THEN** requested flagged files go first in any finding order. Up to half the remaining budget is held for fetched text while other flagged files shrink to excerpts, never past their finding lines. A test or doc file stays whole if useful room remains. Untrusted lines disable both changes
+
+#### Scenario: a deferral asks for more than the fetch budget holds
+- **WHEN** a deferral names a file, or a definition in a partly shown file, too big to fetch whole
+- **THEN** the recheck gets what fits (the named definitions, the opening lines and the outline), never nothing
+
+#### Scenario: a finding needs evidence from consecutive rechecks
+- **WHEN** a deferred finding requests another file on a later pass
+- **THEN** new evidence takes priority and the engine retains previously fetched
+  redacted evidence requested by the still-deferred finding within the remaining
+  file and token budgets. Evidence requested solely by resolved findings is
+  excluded. Prior evidence alone never triggers another call or overrides an
+  unresolved verdict.
+
+#### Scenario: an excerpt still does not fit
+- **WHEN** even the excerpt without its outline is over budget
+- **THEN** windows around the finding lines shrink until they fit, so every finding line stays shown
 
 ### Requirement: One lens cannot flood a review
 
@@ -48,37 +122,75 @@ summary SHALL name the lens and the number dropped; `0` SHALL disable it.
 - **WHEN** a lens returns fewer findings than the bound
 - **THEN** every one is kept and no notice is raised
 
+### Requirement: A model's note to itself never posts
+
+The engine SHALL drop model self-instructions before merge so other agents
+never read them as review instructions. Require both a broken attempt and
+a requested output shape deterministically (e.g. “ignore the corrupted text
+above … output valid JSON only”). Either alone may describe a parser.
+Report counts by lens because genuine findings may be lost too.
+<!-- anchor: quality.self-talk -->
+
+#### Scenario: the note lands inside a finding's body
+- **WHEN** a lens returns a finding whose body carries the note mid-sentence
+- **THEN** the finding is dropped, its siblings post, and the summary names the
+  lens and the count dropped
+
+#### Scenario: the note arrives as a whole finding
+- **WHEN** a lens returns a finding that is nothing but the note
+- **THEN** it is dropped the same way
+
+#### Scenario: a genuine finding mentions JSON
+- **WHEN** a finding says a handler "must return valid JSON" and nothing about a
+  corrupted or discarded attempt
+- **THEN** it is kept
+
 ### Requirement: Verdicts are lenient to read, strict to act on
 
 Each kept verdict SHALL carry a 0-10 confidence score (the auditor tries to
-disprove the finding to reach it); `min_confidence` drops findings scored
-below it, and an unscored kept finding survives any threshold.
+disprove the finding to reach it); `min_confidence` (default 5, 0 is off)
+drops findings scored below it, and an unscored kept finding survives any
+threshold.
 <!-- anchor: quality.verdicts -->
 
 #### Scenario: kept finding has no score
 - **WHEN** a verdict keeps a finding but omits `confidence`
 - **THEN** the finding survives even a `min_confidence` of 10
 
+#### Scenario: the default floor
+- **WHEN** no `min_confidence` is configured and a verdict keeps a finding at 4
+- **THEN** the finding is dropped; one kept at 5 survives
+
 ### Requirement: Suppressions apply before reflection
 
 Known-fine findings SHALL be dropped before the reflection pass — ignored
 fingerprints and inline suppression comments — so audit budget is never spent
-on them.
+on them. An inline comment is PR-head text the author writes, so it never
+suppresses a high or critical security finding; only `ignore_fingerprints`
+(trusted config) can.
 <!-- anchor: quality.suppress -->
 
 #### Scenario: a finding was previously dismissed
 - **WHEN** its fingerprint is in `ignore_fingerprints`
 - **THEN** it never reaches reflection or posting
 
+#### Scenario: a PR hides its own vulnerability behind a pragma
+- **WHEN** a `# lgtmaybe: ignore` comment sits on or above a critical security finding
+- **THEN** the finding is still posted
+
 ### Requirement: Downvoted findings are learned and suppressed
 
 When `learn_feedback` is on, a finding an authorised reviewer reacted 👎 to SHALL
-be suppressed on the next run — its fingerprint is read from GitHub each run and
-carried on `PRContext.feedback_downvotes` into the suppression pass. A high or
-critical security finding is never suppressed this way, so a downvote can never
-hide a serious vulnerability. Best-effort: a gateway without the capability or
-any read error leaves the review untouched, never failing.
+be suppressed on the next run — its fingerprint is read from the forge
+each run (reactions on GitHub, award emoji on GitLab) and carried on
+`PRContext.feedback_downvotes` into the suppression pass. A high or critical
+security finding is never suppressed this way, so a downvote can never hide a
+serious vulnerability.
 <!-- anchor: quality.learned-feedback -->
+
+#### Scenario: Feedback unavailable
+- **WHEN** the gateway lacks feedback support or a read fails
+- **THEN** leave the review unchanged and continue
 
 #### Scenario: a finding was downvoted last run
 - **WHEN** the gateway reports an authorised reviewer's 👎 for its fingerprint
@@ -95,27 +207,115 @@ applied just before posting. Deliberately not a hook: no user code ever runs.
 - **WHEN** a rule matches `category: complexity` under `legacy/**`
 - **THEN** the action applies with no user code executed
 
+### Requirement: Declared co-change rules are checked without a model
+
+A `co_change` rule SHALL be reported as one deterministic finding when a
+changed, not deleted, file matches its `when` glob and no changed file matches
+any of its `expect` globs (the path filters' globs), judged on the whole pull
+request. The finding (`scan:co-change`, path the `when` glob) has no line, so
+it lands in the review body and skips reflection, the scan cap and the
+unanchored floor.
+<!-- anchor: quality.co-change -->
+
+#### Scenario: billing code changes without its tests
+- **WHEN** a rule says `src/billing/**` expects `tests/billing/**` and only `src/billing/a.py` changes
+- **THEN** the review body names the rule, `src/billing/a.py` and the unmet glob
+
+#### Scenario: an earlier commit added the test
+- **WHEN** an incremental run's increment touches only `src/billing/a.py`
+- **THEN** the CLI judged the full PR before scoping (`PRContext.co_change`),
+  so the test changed earlier satisfies the rule
+
+#### Scenario: the PR writes a pragma on the matched file
+- **WHEN** `# lgtmaybe: ignore` sits on the finding's placeholder line
+- **THEN** the finding still posts: the rule is maintainer config
+
+#### Scenario: no rules are declared
+- **WHEN** `co_change` is empty
+- **THEN** findings and summary are byte-identical to a review without the feature
+
+#### Scenario: a later push adds an earlier-sorting billing file
+- **WHEN** the rule stays broken but the matched files change
+- **THEN** the fingerprint and identity are unchanged, so `ignore_fingerprints` still applies
+
+#### Scenario: two rules share a `when` glob
+- **WHEN** one rule expects tests and another docs, and both break
+- **THEN** both post: the anchor is the normalised rule, so their identities differ
+
+#### Scenario: the pull request only deletes billing code
+- **WHEN** every `src/billing/**` file in the change is deleted
+- **THEN** no rule is broken
+
 ### Requirement: Deferred verdicts resolve real definitions
 
-A deferred cross-file symbol SHALL be located structurally with ast-grep in a
-read-only corpus of the PR's base branch (never executed), so the auditor
-re-judges against the real definition instead of guessing. Unsupported
-languages or any ast-grep failure fall back to the plain verdict.
+Symbol resolution SHALL look for deferred definitions with ast-grep in the
+read-only base tree. Never execute source. Leave unsupported requests unresolved.
 <!-- anchor: quality.symbol-resolution -->
 
 #### Scenario: auditor names a symbol outside the diff
-- **WHEN** a verdict needs `validate_tenant` defined in an unshown file
-- **THEN** ast-grep finds its file in the corpus and the auditor re-judges
-  against the actual code
+- **WHEN** a verdict needs an unshown definition
+- **THEN** recheck the definition. Past the cap, prefer the class but save
+  a slot for an inherited or nearby method if needed.
+
+#### Scenario: a new Python function
+- **WHEN** the only need misses path and base lookup with resolution enabled
+- **THEN** allow an unambiguous direct relative import from a changed sibling
+  with one top-level match in the supplied heads. Require an explicit verdict.
+
+#### Scenario: a resolved symbol is sent as its definition
+- **WHEN** a resolved file can be sliced
+- **THEN** charge only the redacted slice including decorators, module lines
+  and enclosing class lines, preserving original line numbers
+
+#### Scenario: a slice would not pay
+- **WHEN** the language is unsupported, ast-grep fails, the name has no
+  definition there, or the slice costs 70% of the file or more
+- **THEN** the whole redacted file is sent, as for a path need
+
+#### Scenario: a later hop names another symbol from a sliced file
+- **WHEN** hop 1 sent a slice of a file for `validate_tenant` and hop 2 names
+  `load_tenant` from the same file
+- **THEN** the file is re-sliced for both, since only what was shown whole
+  counts as seen, and the finding waiting on it is re-judged, not dropped
+
+### Requirement: A whole-file fetch in reflection is an outline
+
+A path need on reflection's first fetch hop SHALL send the redacted file's
+outline: every line but function bodies, each cut body a marker naming its
+lines, and a lead saying `path::name` reads one body. A file at most
+`OUTLINE_MIN_TOKENS` (2,000), one whose outline costs 70% of it or more, an
+unsupported language, any ast-grep failure, and a deferred finding's own file
+are sent whole. The last fetch hop never outlines, since no round follows.
+<!-- anchor: quality.file-outline -->
+
+#### Scenario: the auditor drills into an outline
+- **WHEN** hop 1 sent an outline of `pkg/tenant.py` and hop 2 names
+  `pkg/tenant.py::load_tenant`
+- **THEN** the file is sliced for `load_tenant`, since an outline is not the
+  whole file
+
+#### Scenario: the auditor insists on the file
+- **WHEN** a later hop names `pkg/tenant.py` again after its outline
+- **THEN** the whole redacted file is sent
+
+#### Scenario: a definition the grounding already shows
+- **WHEN** a deferral names a definition in a deferred finding's own file
+- **THEN** the recheck's excerpt of that file shows it once, and no slice of
+  that file is fetched beside it
 
 ### Requirement: Defect findings earn eligibility with causal evidence
 
 The engine SHALL require a non-blank `failure_scenario` for security,
 correctness, deprecation, and performance findings before reflection and SHALL
 apply the rule regardless of model-selected severity. Tests, documentation,
-complexity, intent, ponytail, and custom-lens findings SHALL remain eligible
-without one.
+complexity, intent, ponytail, architecture, and custom-lens findings SHALL
+remain eligible without one.
 <!-- anchor: quality.failure-scenario -->
+
+#### Scenario: Unattributed fast-preset finding
+- **WHEN** the model leaves a fast finding unattributed
+- **THEN** gate its `code-health` group id too because no exempt member is
+  known
 
 #### Scenario: model lowers severity to avoid evidence
 - **WHEN** a correctness finding is marked `low` with no failure scenario
@@ -123,6 +323,10 @@ without one.
 
 #### Scenario: gap finding has no runtime failure
 - **WHEN** a tests finding has `failure_scenario: null`
+- **THEN** it remains eligible for reflection and posting
+
+#### Scenario: architecture finding has no runtime failure
+- **WHEN** an architecture finding has `failure_scenario: null`
 - **THEN** it remains eligible for reflection and posting
 
 ### Requirement: Reflection validates claimed failure scenarios
@@ -141,3 +345,97 @@ override and keep-all audit-error fallback SHALL remain unchanged.
 #### Scenario: reflection is explicitly disabled
 - **WHEN** `--no-reflect` is used
 - **THEN** the presence gate still applies but semantic validation is skipped
+
+### Requirement: Opposing advice is arbitrated, never posted together
+
+Two findings that give opposite advice about the same code SHALL NOT both
+post. Reflection keeps the higher-ranked of two opposite recommendations from
+ranked lenses; a deterministic backstop (`resolve_conflicts`) then drops a
+finding from a declared-opposed lens pair within `NEAR_LINES` of a
+higher-ranked one. Both rank by `PRECEDENCE`, Ponytail 5's review order with
+architecture above complexity and leanness last.
+<!-- anchor: quality.conflicts -->
+
+#### Scenario: Preventing premature location merges
+- **WHEN** opposed findings could share a path, line and side
+- **THEN** run the backstop before location merge and again after reflection
+
+#### Scenario: a cut beside a fix
+- **WHEN** ponytail recommends cutting lines a security finding three lines away says to guard
+- **THEN** only the security finding posts, whatever the two findings' severities
+
+#### Scenario: a cut across a boundary
+- **WHEN** ponytail recommends collapsing a port that an architecture finding on a nearby line relies on
+- **THEN** only the architecture finding posts
+
+#### Scenario: an opposed pair shares one line
+- **WHEN** a medium ponytail cut and a low correctness fix land on the same line
+- **THEN** the correctness finding posts alone: the merge cannot collapse the
+  pair by severity first
+
+#### Scenario: both findings can be right
+- **WHEN** performance and ponytail flag the same loop with compatible advice
+- **THEN** both post: the backstop never drops an undeclared pair, and
+  reflection drops one only when the two actually advise opposite things
+
+#### Scenario: reflection is off
+- **WHEN** `reflect` is false
+- **THEN** the deterministic backstop still drops the opposed lower-ranked finding
+
+#### Scenario: a lens declares no opposition
+- **WHEN** one finding is a group id, unattributed, a custom or pack lens, or a scanner hit
+- **THEN** the backstop never drops it — only declared pairs are arbitrated, and every drop is logged
+
+### Requirement: Reflection drops fixes not worth the churn
+
+Reflection SHALL drop a finding whose fix would leave behaviour, risk and
+maintenance cost practically unchanged, such as swapping one acceptable form
+for another or guarding a case the shown code rules out. It SHALL NOT drop a
+finding on this rule when the finding shows an observable defect.
+<!-- anchor: quality.worth-the-churn -->
+
+#### Scenario: a finding proposes an equivalent rewrite
+- **WHEN** a finding asks to rename a clear local or restate a working loop as a comprehension
+- **THEN** reflection drops it
+
+#### Scenario: a low-severity finding shows a real defect
+- **WHEN** a `low` correctness finding carries a failure scenario the diff supports
+- **THEN** this rule does not drop it
+
+### Requirement: Broad findings are dropped outside intent and spec
+
+When `drop_broad_findings` is on (the default), the engine SHALL drop, after
+reflection and arbitration, every finding the auditor marked `broad`, except
+intent, spec and feature-completeness findings, whose real findings are mostly
+broad, and verified contradictions. The drops SHALL be counted per lens and
+named in the summary, never silent.
+<!-- anchor: quality.broad-drop -->
+
+#### Scenario: Checking a broad contradiction
+- **WHEN** a broad correctness finding has a matched anchor, a failure
+  scenario and confidence of at least 8
+- **THEN** the engine may recheck eligible candidates together once within
+  budget against the reviewed diff. Require incompatible visible outputs for
+  the same valid input and two distinct shown source lines including the
+  anchor. Restore only the original finding without its patch. Absent or
+  invalid evidence leaves it dropped.
+
+#### Scenario: No broad classification
+- **WHEN** a scan finding skips reflection or `--no-reflect` is set
+- **THEN** nothing skipped is marked or dropped as broad
+
+#### Scenario: a proven contradiction
+- **WHEN** a broad correctness finding meets the evidence requirements and the verifier confirms the contradiction
+- **THEN** the original finding proceeds to the ordinary filters without a suggested patch
+
+#### Scenario: a broad correctness finding without a verified contradiction
+- **WHEN** reflection keeps a correctness finding and marks it broad
+- **THEN** it is not posted, and the summary names `correctness` and the count
+
+#### Scenario: a broad intent finding
+- **WHEN** reflection keeps an intent finding and marks it broad
+- **THEN** it posts under the broader observations
+
+#### Scenario: the switch is off
+- **WHEN** `drop_broad_findings` is false
+- **THEN** every broad finding posts under the broader observations

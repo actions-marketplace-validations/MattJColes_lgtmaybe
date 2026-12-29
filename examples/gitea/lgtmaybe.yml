@@ -1,22 +1,31 @@
 # Copy into your Gitea repo at .gitea/workflows/lgtmaybe.yml
 #
 # Gitea Actions reimplements the GitHub Actions runtime, so lgtmaybe's container
-# runs unchanged. Two things differ from the GitHub examples:
+# runs unchanged. Three things to know:
 #
-#   * There is no `pull_request_target`. Gitea runs `pull_request` with the
-#     repository's secrets, so the same fork-safety rule applies for the same
-#     reason: lgtmaybe never checks out or executes pull-request code, it only
-#     reads the diff through the API.
-#   * The token variable is GITEA_TOKEN, and lgtmaybe reads GITHUB_SERVER_URL
-#     (which Gitea sets to your own instance) to know which host to post to.
+#   * The trigger is `pull_request_target` (Gitea 1.21 and later), never
+#     `pull_request`. A `pull_request` run takes its workflow file from the pull
+#     request's own head commit, so a pull request from a branch in this
+#     repository could rewrite this job and send its secrets anywhere.
+#     `pull_request_target` takes the workflow from the base branch instead, as
+#     on GitHub, and lgtmaybe never checks out or executes pull-request code:
+#     it only reads the diff through the API.
+#   * Gitea refuses secret names starting with GITEA_ or GITHUB_, and
+#     `secrets.GITEA_TOKEN` is the automatic job token. Store your own token as
+#     LGTMAYBE_GITEA_TOKEN; the step maps it to the GITEA_TOKEN variable lgtmaybe
+#     reads. lgtmaybe reads GITHUB_SERVER_URL (which Gitea sets to your own
+#     instance) to know which host to post to.
+#   * Repository secrets reach every workflow run in the repository, so anyone
+#     with write access can read them from a workflow on their own branch. Give
+#     write access only to people trusted with these secrets.
 #
-# Add an API key secret for whichever model provider you use. Cloud providers
-# with keyless OIDC (Bedrock, Vertex, Azure) are GitHub-only for now — on Gitea
-# use an API key, or ollama for a fully local review.
+# Add an API key secret for whichever model provider you use, with a spend
+# limit. Keyless OIDC for Bedrock, Vertex and Azure works on GitHub and Forgejo
+# only for now; on Gitea use an API key, or ollama for a fully local review.
 name: lgtmaybe
 
 on:
-  pull_request:
+  pull_request_target:
   issue_comment:
     types: [created]
 
@@ -27,9 +36,11 @@ concurrency:
 jobs:
   review:
     # The issue_comment arm fires on every comment on every pull request, so
-    # require a slash command in the body before claiming a runner.
+    # require a slash command in the body before claiming a runner. Gitea has
+    # no author_association, so lgtmaybe itself ignores a command from anyone
+    # without write access to the repository (no model call).
     if: >-
-      github.event_name == 'pull_request' ||
+      github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, '/review') ||
         contains(github.event.comment.body, '/improve') ||
@@ -38,12 +49,27 @@ jobs:
         contains(github.event.comment.body, '/diagram')))
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/mattjcoles/lgtmaybe:v2
+      image: ghcr.io/mattjcoles/lgtmaybe:v4 # x-release-please-major
     steps:
+      # The base branch only, never the pull request's head, so lgtmaybe can
+      # read your .lgtmaybe.yml. Options with no INPUT_* variable (min_severity,
+      # path filters...) live there. git rather than
+      # actions/checkout, because the lgtmaybe image has no Node.js. A /review
+      # comment carries no base ref, so it reads the default branch's config.
+      - name: Check out the base branch
+        run: |
+          auth=$(printf 'x-access-token:%s' "$JOB_TOKEN" | base64 -w0)
+          git init -q .
+          git -c http.extraHeader="Authorization: basic $auth" fetch -q --depth 1 \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$BASE_REF"
+          git checkout -q FETCH_HEAD
+        env:
+          JOB_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
       - name: Review
         run: python -m lgtmaybe action
         env:
-          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          GITEA_TOKEN: ${{ secrets.LGTMAYBE_GITEA_TOKEN }}
           INPUT_PROVIDER: anthropic
           INPUT_MODEL: claude-sonnet-4-6
           INPUT_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

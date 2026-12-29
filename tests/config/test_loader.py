@@ -1,32 +1,67 @@
 """Tests for the .lgtmaybe.yml config loader.
 
-Precedence: CLI inputs > repo config file > defaults.
+Precedence: CLI inputs > repo config file > user config. There is no built-in
+provider or model: with neither set by any layer, loading fails clearly.
 """
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
-from lgtmaybe.config.loader import load_config
+from lgtmaybe.config.loader import ProviderNotConfigured, load_config
+from lgtmaybe.core.models import ReviewCategory
 
 
-def test_empty_file_yields_defaults(tmp_path):
-    """An empty YAML file produces a valid ReviewConfig with ollama defaults."""
+def test_empty_file_without_provider_is_not_configured(tmp_path):
+    """An empty YAML file names no provider, and there is no built-in guess
+    (the old ollama/llama3 default failed for most users deep in the run)."""
     cfg_file = tmp_path / ".lgtmaybe.yml"
     cfg_file.write_text("")
 
-    cfg = load_config(config_path=cfg_file)
+    with pytest.raises(ProviderNotConfigured) as excinfo:
+        load_config(config_path=cfg_file)
+
+    assert excinfo.value.missing == ("provider", "model")
+
+
+def test_missing_file_without_provider_is_not_configured(tmp_path):
+    """No config anywhere: a clear, catchable error rather than a guess."""
+    with pytest.raises(ProviderNotConfigured, match="No provider configured"):
+        load_config(config_path=tmp_path / ".lgtmaybe.yml")
+
+
+def test_not_configured_is_a_value_error(tmp_path):
+    """Callers that already turn loader ValueErrors into clean CLI errors keep
+    doing so without a new except clause."""
+    with pytest.raises(ValueError, match="lgtmaybe config init"):
+        load_config(config_path=tmp_path / ".lgtmaybe.yml")
+
+
+def test_provider_without_model_names_the_model(tmp_path):
+    """A provider alone is not enough, and the error says which half is missing."""
+    with pytest.raises(ProviderNotConfigured, match="No model configured") as excinfo:
+        load_config(config_path=tmp_path / ".lgtmaybe.yml", provider="ollama")
+
+    assert excinfo.value.missing == ("model",)
+
+
+def test_blank_provider_counts_as_unset(tmp_path):
+    """An empty string (a blank Action input or YAML value) is not a provider."""
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text("provider: ''\nmodel: ''\n")
+
+    with pytest.raises(ProviderNotConfigured):
+        load_config(config_path=cfg_file)
+
+
+def test_flags_alone_configure_the_provider(tmp_path):
+    """--provider/--model with no file at all is a complete configuration."""
+    cfg = load_config(config_path=tmp_path / ".lgtmaybe.yml", provider="ollama", model="m")
 
     assert cfg.provider == "ollama"
-    assert cfg.model == "llama3"
-
-
-def test_missing_file_yields_defaults(tmp_path):
-    """A missing config file produces working defaults without error."""
-    cfg = load_config(config_path=tmp_path / ".lgtmaybe.yml")
-
-    assert cfg.provider == "ollama"
-    assert cfg.model == "llama3"
+    assert cfg.model == "m"
 
 
 def test_file_values_are_applied(tmp_path):
@@ -129,14 +164,14 @@ def test_context_lines_defaults_and_overrides(tmp_path):
     """context_lines defaults to 20, is read from file, and can be overridden (incl. 0)."""
     cfg_file = tmp_path / ".lgtmaybe.yml"
     cfg_file.write_text("provider: openai\nmodel: gpt-4o\n")
-    assert load_config(config_path=cfg_file).context_lines == 20
+    assert load_config(config_path=cfg_file).batching.context_lines == 20
 
     cfg_file.write_text("provider: openai\nmodel: gpt-4o\ncontext_lines: 5\n")
     from_file = load_config(config_path=cfg_file)
-    assert from_file.context_lines == 5
+    assert from_file.batching.context_lines == 5
 
     overridden = load_config(config_path=cfg_file, context_lines=0)
-    assert overridden.context_lines == 0
+    assert overridden.batching.context_lines == 0
 
 
 def test_max_input_tokens_and_num_ctx_defaults_and_overrides(tmp_path):
@@ -145,16 +180,16 @@ def test_max_input_tokens_and_num_ctx_defaults_and_overrides(tmp_path):
     cfg_file.write_text("provider: ollama\nmodel: llama3\n")
 
     base = load_config(config_path=cfg_file)
-    assert base.max_input_tokens == 100_000
-    assert base.num_ctx is None
+    assert base.batching.max_input_tokens == 100_000
+    assert base.request.num_ctx is None
 
     overridden = load_config(
         config_path=cfg_file,
         max_input_tokens=250_000,
         num_ctx=32768,
     )
-    assert overridden.max_input_tokens == 250_000
-    assert overridden.num_ctx == 32768
+    assert overridden.batching.max_input_tokens == 250_000
+    assert overridden.request.num_ctx == 32768
 
 
 def test_cli_input_overrides_provider(tmp_path):
@@ -195,12 +230,12 @@ def test_non_mapping_default_config_is_ignored(tmp_path):
     """Without config_required (the default ./.lgtmaybe.yml probe), a non-mapping
     file is skipped leniently, as before."""
     cfg_file = tmp_path / "list.yml"
-    cfg_file.write_text("- provider: ollama\n")
+    cfg_file.write_text("- provider: openai\n")
 
-    cfg = load_config(config_path=cfg_file)
+    cfg = load_config(config_path=cfg_file, provider="ollama", model="m")
 
     assert cfg.provider == "ollama"
-    assert cfg.model == "llama3"
+    assert cfg.model == "m"
 
 
 def test_unknown_key_in_yaml_raises(tmp_path):
@@ -384,4 +419,99 @@ def test_lens_paths_pack_cannot_escape_bundled_dir(tmp_path, evil):
     cfg_file.write_text(f"provider: ollama\nmodel: m\nlens_paths:\n  - {evil}\n")
 
     with pytest.raises(ValueError, match="lens pack"):
+        load_config(config_path=cfg_file)
+
+
+def test_risk_round_trips_from_file(tmp_path):
+    """risk.enabled defaults on; risk.core_paths comes from .lgtmaybe.yml."""
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text("provider: openai\nmodel: gpt-4o\n")
+    assert load_config(config_path=cfg_file).risk.enabled is True
+
+    cfg_file.write_text(
+        "provider: openai\nmodel: gpt-4o\n"
+        "risk:\n  enabled: false\n  core_paths: ['src/shared/**']\n"
+    )
+    cfg = load_config(config_path=cfg_file)
+    assert cfg.risk.enabled is False
+    assert cfg.risk.core_paths == ["src/shared/**"]
+
+
+def test_project_profile_loads_from_file(tmp_path):
+    """A `project:` block calibrates the review; a prototype raises the floor."""
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text(
+        "provider: openai\nmodel: gpt-4o\n"
+        "project:\n  stage: prototype\n  domain: internal tooling\n  notes: Demo only.\n"
+    )
+
+    cfg = load_config(config_path=cfg_file)
+
+    assert cfg.project.stage == "prototype"
+    assert cfg.project.domain == "internal tooling"
+    assert cfg.project.notes == "Demo only."
+    assert cfg.min_severity == "medium"
+
+
+def test_cli_severity_floor_beats_the_project_default(tmp_path):
+    """An explicitly supplied min_severity is never overridden by the stage."""
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text("provider: openai\nmodel: gpt-4o\nproject:\n  stage: prototype\n")
+
+    cfg = load_config(config_path=cfg_file, min_severity="low")
+
+    assert cfg.min_severity == "low"
+
+
+def test_a_config_listing_the_architecture_lens_selects_it(tmp_path, caplog) -> None:
+    """A 2.x config that lists `architecture` runs the lens again, with no warning."""
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text(
+        "provider: ollama\nmodel: llama3\ncategories: [security, architecture]\n",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        cfg = load_config(config_path=cfg_file)
+
+    assert cfg.categories == [ReviewCategory.security, ReviewCategory.architecture]
+    assert not any("architecture" in r.getMessage() for r in caplog.records)
+
+
+def test_an_unknown_category_is_still_rejected(tmp_path) -> None:
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text(
+        "provider: ollama\nmodel: llama3\ncategories: [architecure]\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="architecure"):
+        load_config(config_path=cfg_file)
+
+
+def test_co_change_rules_load_from_repo_config(tmp_path):
+    """`co_change` is YAML-only (a list of objects, like finding_rules)."""
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text(
+        "provider: ollama\n"
+        "model: qwen3.6:27b\n"
+        "co_change:\n"
+        "  - when: 'src/billing/**'\n"
+        "    expect: ['tests/billing/**', 'docs/billing.md']\n"
+        "    severity: medium\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(config_path=cfg_file)
+
+    (rule,) = cfg.co_change
+    assert rule.when == "src/billing/**"
+    assert rule.expect == ["tests/billing/**", "docs/billing.md"]
+    assert rule.severity == "medium"
+
+
+def test_a_co_change_rule_without_expect_fails_loudly(tmp_path):
+    cfg_file = tmp_path / ".lgtmaybe.yml"
+    cfg_file.write_text(
+        "provider: ollama\nmodel: m\nco_change:\n  - when: 'src/**'\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="expect"):
         load_config(config_path=cfg_file)

@@ -1,4 +1,4 @@
-# ast-grep anchors for github-posting — see "Living specs" in CLAUDE.md.
+# ast-grep anchors for github-posting — see "Living specs" in AGENTS.md.
 
 github.context:
   rule:
@@ -49,7 +49,7 @@ github.incremental:
     files: [src/lgtmaybe/github/**/*.py]
   - rule:
       kind: function_definition
-      has: { field: name, regex: '^mark_reviewed$' }
+      has: { field: name, regex: '^last_reviewed_sha$' }
     files: [src/lgtmaybe/github/**/*.py]
   - rule:
       kind: function_definition
@@ -64,7 +64,7 @@ github.resolve-fixed:
   - rule:
       kind: function_definition
       has: { field: name, regex: '^validate_findings$' }
-    files: [src/lgtmaybe/engine/**/*.py]
+    files: [src/lgtmaybe/features/**/*.py]
 
 github.feedback:
   rule:
@@ -92,7 +92,7 @@ github.labels:
   - rule:
       kind: function_definition
       has: { field: name, regex: '^compute_labels$' }
-    files: [src/lgtmaybe/engine/**/*.py]
+    files: [src/lgtmaybe/features/**/*.py]
   - rule:
       kind: function_definition
       has: { field: name, regex: '^apply_pr_labels$' }

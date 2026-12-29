@@ -27,11 +27,14 @@ from collections.abc import Callable, Iterator
 from enum import StrEnum
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from lgtmaybe.core.models import ReviewFinding
+from lgtmaybe.core.logging import get_logger
+from lgtmaybe.core.models import ReviewFinding, Withdrawal
 
 _M = TypeVar("_M", bound=BaseModel)
+
+_log = get_logger(__name__)
 
 
 class ParseFailure(StrEnum):
@@ -303,6 +306,23 @@ def _is_container(value: Any) -> bool:
     return isinstance(value, dict) and isinstance(value.get("findings"), list)
 
 
+# Fields the engine derives after parsing (re-anchoring and reflection), so a
+# reviewing model's own value is meaningless — and, since they sit on the schema
+# the lens call advertises, a model will fill them in anyway. Claude scores
+# `confidence` on 0-100, which failed the strict 0-10 bound and took every
+# finding in the lens down with it. The same three `reflect` hides from the
+# auditor. `category` is deliberately NOT here: a merged lens reads the model's
+# per-finding attribution.
+_ENGINE_OWNED = frozenset({"anchored", "broad", "confidence"})
+
+
+def _validate_finding(item: Any) -> ReviewFinding:
+    """*item* as a ReviewFinding, with any engine-owned field the model wrote dropped."""
+    if isinstance(item, dict):
+        item = {k: v for k, v in item.items() if k not in _ENGINE_OWNED}
+    return ReviewFinding.model_validate(item)
+
+
 def _recover_complete_findings(raw: str) -> list[ReviewFinding]:
     """Every valid finding the model finished emitting before it was cut off.
 
@@ -317,7 +337,7 @@ def _recover_complete_findings(raw: str) -> list[ReviewFinding]:
         if not isinstance(value, dict) or _is_container(value):
             continue
         try:
-            recovered.append(ReviewFinding.model_validate(value))
+            recovered.append(_validate_finding(value))
         except Exception:  # noqa: S110 — a non-finding object is simply not one
             continue
     return recovered
@@ -358,15 +378,82 @@ def parse_needs(raw: str) -> list[str]:
     return []
 
 
+def _withdrawals_of(items: Any) -> list[Withdrawal]:
+    """*items* (an envelope's ``withdraw`` value) as validated withdrawals.
+
+    Each entry is validated on its own (strict, so ``"0"`` is no index): a
+    negative or non-integer index, a blank reason or a drifted field drops that
+    entry only. A value that is not a list is no withdrawal at all.
+    """
+    if not isinstance(items, list):
+        return []
+    parsed: list[Withdrawal] = []
+    for item in items:
+        try:
+            parsed.append(Withdrawal.model_validate(item, strict=True))
+        except ValidationError:
+            continue
+    return parsed
+
+
+def _is_envelope(value: Any) -> bool:
+    """Whether *value* is a ``{"findings": [...]}`` envelope object."""
+    return isinstance(value, dict) and isinstance(value.get("findings"), list)
+
+
+def parse_rerun(raw: str) -> tuple[list[ReviewFinding], list[Withdrawal]]:
+    """A retrieval re-run's findings and ``withdraw`` list, read from ONE envelope.
+
+    The findings are parsed exactly as :func:`parse_findings` reads them, and the
+    withdrawals come from the very envelope those findings came from, never from
+    some other object in the reply: an example ``{"withdraw": [...]}`` ahead of
+    the real answer must not take back a finding the answer keeps. Two
+    different envelopes in one reply are ambiguous (which is the answer?), and
+    a wrong guess deletes a real finding, so then nothing is withdrawn. A bare
+    array or lone finding carries no withdrawals.
+
+    Whether an index is in range, and whether its finding may be withdrawn, is
+    the engine's call (``engine/withdraw.py``): only it holds the list the index
+    points into.
+
+    Raises:
+        ParseError: exactly when :func:`parse_findings` would.
+    """
+    findings, source = _parse_findings_from(raw)
+    if not _is_envelope(source):
+        return findings, []
+    envelopes = {
+        json.dumps(value, sort_keys=True) for value in iter_json_values(raw) if _is_envelope(value)
+    }
+    if len(envelopes) > 1:
+        _log.warning(
+            "re-run reply held more than one findings envelope; ignoring its withdrawals",
+            extra={"envelopes": len(envelopes)},
+        )
+        return findings, []
+    return findings, _withdrawals_of(source.get("withdraw"))
+
+
 def parse_findings(raw: str) -> list[ReviewFinding]:
     """Parse *raw* LLM text into a list of ReviewFinding objects.
 
     Accepts the ``{"findings": [...]}`` structured-output envelope or a bare
     array, with reasoning blocks, fences, prose (even bracket-bearing prose), and
-    trailing commas tolerated.
+    trailing commas tolerated. Each finding is validated on its own: an invalid
+    one is dropped (and logged) while its valid siblings are kept.
 
     Raises:
         ParseError: if the text cannot be recovered into valid findings.
+    """
+    return _parse_findings_from(raw)[0]
+
+
+def _parse_findings_from(raw: str) -> tuple[list[ReviewFinding], Any]:
+    """:func:`parse_findings`, plus the JSON value the findings were read from.
+
+    The value is the envelope or array that supplied them, or None for a lone
+    finding object. :func:`parse_rerun` reads ``withdraw`` off that same value,
+    so the two can never come from different objects in one reply.
     """
     if not raw or not raw.strip():
         raise ParseError("Empty response from provider", shape=ParseFailure.empty)
@@ -387,13 +474,37 @@ def parse_findings(raw: str) -> list[ReviewFinding]:
         items = _as_findings_list(value)
         if items is None:
             continue
-        try:
-            parsed = [ReviewFinding.model_validate(item) for item in items]
-        except Exception as exc:
-            last_error = exc
+        # Item by item: one rejected finding (an unknown severity, `line: 0`, an
+        # extra field) must not take its valid siblings down with it.
+        parsed: list[ReviewFinding] = []
+        rejected: list[ValidationError] = []
+        for item in items:
+            try:
+                parsed.append(_validate_finding(item))
+            except ValidationError as exc:
+                rejected.append(exc)
+        if rejected and not parsed:
+            last_error = rejected[0]
             continue
+        if rejected:
+            # Field locations and error types only — never the input values,
+            # which are the provider's body.
+            _log.warning(
+                "dropped findings that failed validation",
+                extra={
+                    "rejected": len(rejected),
+                    "kept": len(parsed),
+                    "errors": sorted(
+                        {
+                            f"{'.'.join(map(str, err['loc']))}: {err['type']}"
+                            for exc in rejected
+                            for err in exc.errors()
+                        }
+                    ),
+                },
+            )
         if _is_container(value):
-            return parsed
+            return parsed, value
         single = single if single is not None else parsed
 
     # Checked BEFORE returning a bare object or reporting the validation error
@@ -403,12 +514,12 @@ def parse_findings(raw: str) -> list[ReviewFinding]:
     # the schema (a symptom reported in place of the cause).
     if _is_unterminated(_strip_think_blocks(raw)):
         raise ParseError(
-            "Response ended mid-JSON — the model ran out of output tokens",
+            "Response ended mid-JSON: the model ran out of output tokens",
             shape=ParseFailure.truncated,
             recovered=_recover_complete_findings(raw),
         )
     if single is not None:
-        return single
+        return single, None
     if last_error is not None:
         # Something WAS findings-shaped and the strict schema refused it, which
         # `_classify` cannot see: by its lights the payload decoded fine.

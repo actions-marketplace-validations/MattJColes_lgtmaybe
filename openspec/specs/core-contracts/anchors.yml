@@ -1,4 +1,4 @@
-# ast-grep anchors for core-contracts — see "Living specs" in CLAUDE.md.
+# ast-grep anchors for core-contracts — see "Living specs" in AGENTS.md.
 # Rules match code shape (kind + name), never paths/lines or `pattern:`.
 
 core.provider-port:
@@ -8,10 +8,14 @@ core.provider-port:
   files: [src/lgtmaybe/**/*.py]
 
 core.gateway-port:
-  rule:
-    kind: class_definition
-    has: { field: name, regex: '^ReviewGateway$' }
-  files: [src/lgtmaybe/**/*.py]
+  - rule:
+      kind: class_definition
+      has: { field: name, regex: '^ReviewGateway$' }
+    files: [src/lgtmaybe/**/*.py]
+  - rule:
+      kind: class_definition
+      has: { field: name, regex: '^ReviewSubmission$' }
+    files: [src/lgtmaybe/core/**/*.py]
 
 core.engine-port:
   rule:
@@ -34,6 +38,12 @@ core.config:
       kind: class_definition
       has: { field: name, regex: '^Severity$' }
     files: [src/lgtmaybe/**/*.py]
+
+core.config-groups:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^_lift_flat_keys$' }
+  files: [src/lgtmaybe/core/**/*.py]
 
 core.lenses:
   - rule:

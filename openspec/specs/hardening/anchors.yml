@@ -1,4 +1,4 @@
-# ast-grep anchors for hardening — see "Living specs" in CLAUDE.md.
+# ast-grep anchors for hardening — see "Living specs" in AGENTS.md.
 
 hardening.wrap-diff:
   - rule:
@@ -20,6 +20,30 @@ hardening.wrap-hints:
   rule:
     kind: function_definition
     has: { field: name, regex: '^wrap_hints$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+hardening.wrap-related-tests:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^wrap_related_tests$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+hardening.wrap-sibling-sites:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^wrap_sibling_sites$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+hardening.wrap-work-items:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^wrap_work_items$' }
+  files: [src/lgtmaybe/engine/**/*.py]
+
+hardening.wrap-earlier:
+  rule:
+    kind: function_definition
+    has: { field: name, regex: '^wrap_earlier$' }
   files: [src/lgtmaybe/engine/**/*.py]
 
 hardening.audit-untrusted:

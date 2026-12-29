@@ -23,30 +23,54 @@ import httpx
 from tenacity import Retrying, retry_if_result, stop_after_attempt
 
 from lgtmaybe.core.comment import (
-    FINDING_MARKER,
-    IDENTITY_MARKER,
+    DESCRIBE_MARKER_FAMILY,
+    DIAGRAM_MARKER_FAMILY,
+    DIAGRAMMED_MARKER,
+    REVIEWED_DIFF_MARKER,
+    REVIEWED_MARKER,
     current_finding_keys,
+    diagrammed_marker,
     finding_keys,
+    last_match,
     marker,
+    partition_findings,
     render_broad,
     render_demoted,
     render_inline_body,
+    retire_stamped_ids,
+    reviewed_diff_marker,
+    reviewed_marker,
+    split_stamped_ids,
+    stamped_ids,
+    strip_markers,
+    unposted,
 )
 from lgtmaybe.core.diff import (
     CommentableLines,
     build_commentable_lines,
+    is_deleted_patch,
     is_reviewable,
     is_scannable_manifest,
 )
+from lgtmaybe.core.diffparse import split_by_file
+from lgtmaybe.core.forge import github_style_work_item, linked_work_items, part_of_numbers
+from lgtmaybe.core.head_texts import fetch_head_texts, is_repository_path
 from lgtmaybe.core.logging import get_logger
 from lgtmaybe.core.models import (
     EFFORT_PREFIX,
+    RISK_PREFIX,
     SECURITY_LABEL,
     SPLITTING_LABEL,
     ActiveFinding,
+    LinkedWorkItems,
     PRContext,
+    PRStack,
     ReviewFinding,
+    ReviewSubmission,
+    StackLayer,
 )
+from lgtmaybe.core.ports import DiffUnavailable
+from lgtmaybe.core.stable_head import fetch_at_stable_head
 
 from .checkout import clone_base_tree
 
@@ -56,14 +80,17 @@ _log = get_logger(__name__)
 # PR's file listing — is not. The timeout exists to cap a hung socket, not to
 # race a slow-but-healthy response into a failed review.
 _TIMEOUT = httpx.Timeout(60.0)
-_MARKER = "<!-- lgtmaybe -->"
+_MARKER = marker("lgtmaybe", None)
 _GRAPHQL_URL = "https://api.github.com/graphql"
 
 # The superset of review-thread fields used across one run. Fetching them once
 # is cheaper than paging the same connection separately for each consumer.
+# ``viewerDidAuthor`` is how a thread is known to be ours: GitHub answers it for
+# the token's own identity, where a login compare would have to reconcile REST's
+# ``name[bot]`` with GraphQL's bare ``name`` for an App.
 _THREAD_NODE_FIELDS = """
 id isResolved isOutdated path
-comments(first:1){ nodes{ body databaseId
+comments(first:1){ nodes{ body databaseId viewerDidAuthor
   reactions(content: THUMBS_DOWN, first: 50){ nodes{ user{ login } } }
 } }
 """
@@ -80,27 +107,30 @@ _THREADS_QUERY = """
         }
         """
 
+# Ten leaves room to drop issues of other repositories and still keep three.
+_CLOSING_ISSUES_QUERY = """
+        query($owner:String!,$name:String!,$number:Int!){
+          repository(owner:$owner,name:$name){
+            pullRequest(number:$number){
+              closingIssuesReferences(first:10){
+                nodes{ number title body repository{ nameWithOwner } }
+              }
+            }
+          }
+        }
+        """
+
 # Stable name for the merge-gate Check Run (`fail_on`). Teams mark this exact
 # name as a required status check in branch protection, so it must not change.
 _CHECK_RUN_NAME = "lgtmaybe"
 
-# When resolve-on-fix collapses a thread, the original comment's marker is
-# rewritten into this disjoint "resolved" family so the active-marker scan
-# (``_existing_finding_keys``) no longer sees it — a finding that
-# reappears after being fixed posts again instead of being suppressed forever.
-_ACTIVE_MARKER_PREFIX = "<!-- lgtmaybe-finding:"
-_RESOLVED_MARKER_PREFIX = "<!-- lgtmaybe-resolved-fingerprint:"
-
-# The identity family's own resolved-family prefix, mirroring the fingerprint's,
-# so collapsing a thread hides both of a comment's markers from the active scan.
-_ACTIVE_IDENTITY_PREFIX = "<!-- lgtmaybe-identity:"
-_RESOLVED_IDENTITY_PREFIX = "<!-- lgtmaybe-resolved-identity:"
-
 # Hidden marker stamped into the summary review body recording the head SHA
 # this review covered, so the next run can review only the commits pushed
 # since (commit-scoped incremental review). The capture group is the SHA.
-_REVIEWED_MARKER = re.compile(r"<!-- lgtmaybe-reviewed:([0-9a-f]{7,40}) -->")
-_DIAGRAMMED_MARKER = re.compile(r"<!-- lgtmaybe-diagrammed:([0-9a-f]{7,40}) -->")
+# Defined in core.comment so every forge stamps the same wire format.
+_REVIEWED_MARKER = REVIEWED_MARKER
+_DIAGRAMMED_MARKER = DIAGRAMMED_MARKER
+_REVIEWED_DIFF_MARKER = REVIEWED_DIFF_MARKER
 
 
 # Concurrency for the per-file head-content fetch. The contents are independent
@@ -111,6 +141,15 @@ _CONTENT_FETCH_WORKERS = 8
 # these are writes (reply, resolve, marker rewrite) against one PR, and GitHub
 # is stricter about concurrent mutations than concurrent reads.
 _RESOLVE_WORKERS = 4
+
+
+# How many other layers of a stack to name, each side of this PR. Each costs a
+# lookup or two, and a model reading ten layer summaries is past the point where
+# they help; a chain walk also stops here, so a cycle cannot run away.
+_MAX_STACK_LAYERS = 8
+# Layers fetched at once. Each layer is one or two independent GETs, so a deep
+# stack must not pay them one after another on the context fetch.
+_STACK_FETCH_WORKERS = 4
 
 
 def _head_ref(meta: dict[str, Any]) -> str:
@@ -125,9 +164,33 @@ def _head_ref(meta: dict[str, Any]) -> str:
 
 
 def _first_comment(node: dict[str, Any]) -> dict[str, Any]:
-    """A review thread's opening comment, or ``{}`` when it has none."""
+    """A review thread's opening comment when WE wrote it, else ``{}``.
+
+    Every thread consumer — resolve-on-fix, follow-up validation, the open-thread
+    count, 👎 learning — reads our hidden ids off this comment. Anyone can type
+    those ids (the identity is a prose-free hash), so a thread someone else
+    opened is treated exactly like one with no comments: never ours.
+    """
     comments = node.get("comments", {}).get("nodes", [])
-    return comments[0] if comments else {}
+    first = comments[0] if comments else {}
+    return first if first.get("viewerDidAuthor") is True else {}
+
+
+def _authored_by(item: dict[str, Any], login: str) -> bool:
+    """Whether a REST review or comment payload was written by *login*."""
+    user = item.get("user")
+    return isinstance(user, dict) and user.get("login") == login
+
+
+def _diff_refusal_reason(resp: httpx.Response) -> str:
+    """GitHub's own words for refusing the diff, with the status for context."""
+    try:
+        message = resp.json().get("message")
+    except (ValueError, AttributeError):
+        message = None
+    if not isinstance(message, str) or not message.strip():
+        message = "GitHub would not serve the diff for this pull request."
+    return f"{message.strip()} (HTTP 406 from {resp.request.url})"
 
 
 class RestGitHubGateway:
@@ -168,8 +231,8 @@ class RestGitHubGateway:
         # comment, and the change diagram, so an update of one never clobbers
         # another. Each is scoped to the provider/model key when there is one.
         self._marker = marker("lgtmaybe", marker_key)
-        self._describe_marker = marker("lgtmaybe-describe", marker_key)
-        self._diagram_marker = marker("lgtmaybe-diagram", marker_key)
+        self._describe_marker = marker(DESCRIBE_MARKER_FAMILY, marker_key)
+        self._diagram_marker = marker(DIAGRAM_MARKER_FAMILY, marker_key)
         self._resolve_fixed = resolve_fixed
         # Per-run cache of "does this login have write+ access?" — feedback
         # learning only trusts a 👎 from someone who can push, and a PR's
@@ -185,32 +248,20 @@ class RestGitHubGateway:
         # and only if a symbol deferral actually needs it). _done guards the one-shot.
         self._base_root: Path | None = None
         self._base_root_done = False
-        # Incremental-review scope: when set (via set_incremental_scope), only
-        # this run's reviewed paths. Resolve-on-fix then skips threads on other
-        # paths — a finding absent merely because its file wasn't re-reviewed
-        # this run must never be spuriously resolved. None = full review.
-        self._incremental_paths: set[str] | None = None
-        self._validated_fixed_thread_ids: set[str] | None = None
+        # Read cache of list_active_findings, for resolving the threads a
+        # submission's validated allowlist names without re-walking them.
         self._active_findings: list[ActiveFinding] | None = None
         self._review_threads_cache: list[dict[str, Any]] | None = None
         # Whether to fetch dependency manifests for the vulnerability scanner
         # (set via set_scan_manifests). Off by default so the overwhelming
         # majority of runs — static analysis is opt-in — pay no extra API calls.
         self._scan_manifests = False
-        # Head SHA this run actually reviewed (set via mark_reviewed by the
-        # orchestrator on the success path only). Drives the reviewed-SHA stamp
-        # and re-run inline-comment posting. Deliberately NOT inferred inside
-        # post_review: a failure notice posts through the same method and must
-        # never record "reviewed up to head" — the next run would then skip
-        # commits nobody reviewed.
-        self._reviewed_sha: str | None = None
-        # Memoized marker-review lookup: last_reviewed_sha (incremental) and
-        # post_review both walk the full paginated reviews list for the same
-        # marker, and nothing posts a review between the two reads within one
-        # run — so the second walk is always identical. _done guards the
-        # one-shot, since None is a valid "no marker review" result.
-        self._existing_review_entry: tuple[int, str] | None = None
+        # Watermark reads and pre-post lookup share one paginated scan. A
+        # successful post invalidates it so later reads see the new native summary.
+        # _done distinguishes a cached missing match from an unfetched list.
+        self._existing_review_entry: tuple[int, str, str | None] | None = None
         self._existing_review_done = False
+        self._posting_login: str | None = None
 
     def _post(self, url: str, **kwargs: Any) -> httpx.Response:
         """POST once more when GitHub explicitly tells us how long to wait."""
@@ -244,28 +295,38 @@ class RestGitHubGateway:
     # ------------------------------------------------------------------
 
     def get_pr_context(self) -> PRContext:
-        """Fetch PR metadata, unified diff, and the full paginated files list."""
-        # Fetch metadata (base/head SHAs)
-        meta = self._pr_meta()
-        try:
-            base_sha: str = meta["base"]["sha"]
-            head_sha: str = meta["head"]["sha"]
-        except (KeyError, TypeError) as exc:
-            raise RuntimeError(
-                f"PR metadata for {self._repo}#{self._pr_number} is missing the "
-                f"base/head SHA — unexpected GitHub API response ({exc})."
-            ) from exc
-        self._head_sha = head_sha  # cache for on-demand get_file_contents fetches
+        """Fetch PR metadata and the unified diff between the captured commits."""
 
-        # Fetch unified diff
-        diff = self._fetch_pr_diff()
+        def read_meta() -> Any:
+            # Bypasses `_pr_meta`'s cache, which would hide a push, and refreshes it.
+            self._meta = self._get_json(self._pr_api)
+            return self._meta
 
-        # Fetch paginated files list
-        changed_files = [
-            item["filename"]
-            for resp in self._paginate(f"{self._pr_api}/files?per_page=100")
-            for item in resp.json()
-        ]
+        def shas(meta: Any) -> tuple[str, str]:
+            try:
+                return meta["base"]["sha"], meta["head"]["sha"]
+            except (KeyError, TypeError) as exc:
+                raise RuntimeError(
+                    f"PR metadata for {self._repo}#{self._pr_number} is missing the "
+                    f"base/head SHA, an unexpected GitHub API response ({exc})."
+                ) from exc
+
+        def fetch_listing(meta: Any) -> str:
+            base, head = shas(meta)
+            return self._fetch_pr_diff(f"{self._api}/compare/{base}...{head}")
+
+        meta, diff = fetch_at_stable_head(
+            read_meta, shas, fetch_listing, change=f"{self._repo}#{self._pr_number}"
+        )
+        base_sha, head_sha = shas(meta)
+        # The JSON compare listing stops at 300 files. Read paths and deletions
+        # from the same raw comparison instead, checking against the PR total.
+        patches = split_by_file(diff, None)
+        if len(patches) != meta.get("changed_files"):
+            raise RuntimeError("GitHub comparison is incomplete: changed file count mismatch")
+        self._head_sha = head_sha
+        changed_files = [path for path, _ in patches]
+        present = [path for path, patch in patches if not is_deleted_patch(patch)]
 
         # Fetch head-revision text of reviewable files so the engine can pad hunks
         # with surrounding context. Read-only API fetch — never a checkout — and
@@ -276,31 +337,35 @@ class RestGitHubGateway:
         # disclosure metadata. It shares nothing with the content fetches, so it
         # rides the same pool rather than sitting in front of them: on the common
         # single-page PR the whole count hides inside the file-fetch latency.
-        reviewable = [path for path in changed_files if is_reviewable(path)]
+        reviewable = [path for path in present if is_reviewable(path)]
         # Dependency manifests for the vulnerability scanner. Lockfiles are not
         # reviewable, so they are fetched separately and kept out of
         # `file_contents` — see PRContext.scan_contents. Only fetched when
         # something will actually read them.
         scannable = (
-            [path for path in changed_files if is_scannable_manifest(path)]
+            [path for path in present if is_scannable_manifest(path)]
             if self._scan_manifests
             else []
         )
-        file_contents: dict[str, str] = {}
-        scan_contents: dict[str, str] = {}
         # +1, not a shared slot: the count must be free, and taking a worker
         # from the pool would narrow content fetching to
         # _CONTENT_FETCH_WORKERS - 1 for as long as the count runs — turning an
         # overlap into a slowdown on exactly the wide PRs the pool sizing is for.
-        with ThreadPoolExecutor(max_workers=_CONTENT_FETCH_WORKERS + 1) as pool:
+        with ThreadPoolExecutor(max_workers=_CONTENT_FETCH_WORKERS + 3) as pool:
             open_threads = pool.submit(self.count_open_finding_threads)
-            if scannable:
-                scanned = pool.map(lambda p: (p, self._get_file_content(p, head_sha)), scannable)
-                scan_contents = {path: text for path, text in scanned if text is not None}
-            if reviewable:
-                results = pool.map(lambda p: (p, self._get_file_content(p, head_sha)), reviewable)
-                file_contents = {path: content for path, content in results if content is not None}
+            # Like the count: metadata on its own slot, overlapping the fetches.
+            stack = pool.submit(self._fetch_stack, meta)
+            commits = pool.submit(self._fetch_commit_subjects)
+
+            def fetch(path: str) -> str | None:
+                return self._get_file_content(path, head_sha)
+
+            # One read per path across both corpora, submitted after the
+            # metadata futures above so the fetches stay one wave with them.
+            scan_contents, file_contents = fetch_head_texts(pool, fetch, scannable, reviewable)
             open_finding_threads = open_threads.result()
+            pr_stack = stack.result()
+            commit_messages = commits.result()
 
         return PRContext(
             diff=diff,
@@ -313,43 +378,184 @@ class RestGitHubGateway:
             scan_contents=scan_contents,
             title=meta.get("title") or "",
             description=meta.get("body") or "",
-            commit_messages=self._fetch_commit_subjects(),
+            commit_messages=commit_messages,
             head_branch=_head_ref(meta),
             open_finding_threads=open_finding_threads,
+            stack=pr_stack,
         )
 
-    def post_review(
-        self,
-        findings: list[ReviewFinding],
-        summary: str,
-        diff: str | None = None,
-    ) -> None:
+    # ------------------------------------------------------------------
+    # Stacked pull requests (adapter-only, read into PRContext.stack)
+    # ------------------------------------------------------------------
+
+    def _fetch_stack(self, meta: dict[str, Any]) -> PRStack | None:
+        """Where this PR sits in a stack of pull requests, or None.
+
+        GitHub's native stacks put a ``stack`` object on the PR; the stacks API
+        then lists every layer bottom to top. Older tools (Graphite, ghstack,
+        git-town) stack by basing each PR on the branch of the one below, so
+        without the object the chain is walked by branch name. Best-effort
+        context: any failure is logged and the review goes on without it.
+        """
+        try:
+            native = meta.get("stack")
+            if isinstance(native, dict):
+                return self._native_stack(native)
+            return self._chained_stack(meta)
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError) as exc:
+            _log.warning("could not read the pull request's stack", extra={"error": str(exc)})
+            return None
+
+    def _native_stack(self, native: dict[str, Any]) -> PRStack | None:
+        listing = self._get_json(f"{self._api}/stacks/{int(native['number'])}")
+        numbers = [
+            int(pr["number"])
+            for pr in listing["pull_requests"]
+            if pr.get("state", "open") == "open"
+        ]
+        if self._pr_number not in numbers:
+            return None
+        at = numbers.index(self._pr_number)
+        below = numbers[:at][-_MAX_STACK_LAYERS:]
+        above = numbers[at + 1 :][:_MAX_STACK_LAYERS]
+        layers = self._stack_layers([(number, None) for number in below + above])
+        # Position and size from the listing, not the payload: the block names the
+        # listing's layers, and the payload can still count ones no longer open.
+        return PRStack(
+            position=at + 1,
+            size=len(numbers),
+            base_ref=str(native["base"]["ref"]),
+            below=layers[: len(below)],
+            above=layers[len(below) :],
+        )
+
+    def _chained_stack(self, meta: dict[str, Any]) -> PRStack | None:
+        """The chain of open PRs this one is based on, and those based on it.
+
+        Same-repository only: a fork's branch names say nothing about this
+        repository's branches. A side ends naturally at the default branch or a
+        step with no match (a branch no PR heads, a last layer). An ambiguous
+        step, a branch already seen or the layer cap also end it, but leave the
+        stack ``complete=False``: its position, size and base are then guesses,
+        and the engine does not present them as facts.
+        """
+        head = meta.get("head") or {}
+        if (head.get("repo") or {}).get("full_name") != self._repo:
+            return None
+        base = meta["base"]
+        default = (base.get("repo") or {}).get("default_branch")
+        ref, head_ref = str(base["ref"]), str(head["ref"])
+        owner = quote(self._repo.split("/", 1)[0], safe="")
+        seen = {head_ref}
+        # (number, title) per layer while walking: each step depends on the one
+        # before, but the layers' file lists do not, so they are fetched after.
+        below: list[tuple[int, str | None]] = []
+        complete = True
+        while ref != default:
+            if ref in seen or len(below) == _MAX_STACK_LAYERS:
+                complete = False
+                break
+            parents = self._get_json(
+                f"{self._api}/pulls?state=open&head={owner}:{quote(ref, safe='')}&per_page=2"
+            )
+            if len(parents) != 1:
+                complete = complete and not parents
+                break
+            seen.add(ref)
+            below.insert(0, (int(parents[0]["number"]), parents[0].get("title")))
+            ref = str(parents[0]["base"]["ref"])
+        above: list[tuple[int, str | None]] = []
+        tip = head_ref
+        while True:
+            children = self._get_json(
+                f"{self._api}/pulls?state=open&base={quote(tip, safe='')}&per_page=2"
+            )
+            if len(children) != 1:
+                complete = complete and not children
+                break
+            child_head = children[0]["head"]
+            tip = str(child_head["ref"])
+            if (child_head.get("repo") or {}).get("full_name") != self._repo:
+                break  # a fork's PR is not a layer: this side ends here
+            if tip in seen or len(above) == _MAX_STACK_LAYERS:
+                complete = False
+                break
+            seen.add(tip)
+            above.append((int(children[0]["number"]), children[0].get("title")))
+        if not below and not above:
+            return None
+        layers = self._stack_layers(below + above)
+        return PRStack(
+            position=len(below) + 1,
+            size=len(below) + 1 + len(above),
+            base_ref=ref,
+            below=layers[: len(below)],
+            above=layers[len(below) :],
+            complete=complete,
+        )
+
+    def _stack_layers(self, layers: list[tuple[int, str | None]]) -> list[StackLayer]:
+        """Fetch several layers at once, keeping their bottom-to-top order."""
+        if not layers:
+            return []
+        with ThreadPoolExecutor(max_workers=min(len(layers), _STACK_FETCH_WORKERS)) as pool:
+            return list(pool.map(lambda layer: self._stack_layer(*layer), layers))
+
+    def _stack_layer(self, number: int, title: str | None = None) -> StackLayer:
+        """Another layer's number, title and changed files (the first page)."""
+        if title is None:
+            title = str(self._get_json(f"{self._api}/pulls/{number}").get("title") or "")
+        files = self._get_json(f"{self._api}/pulls/{number}/files?per_page=100")
+        return StackLayer(
+            number=number, title=title, files=[str(item["filename"]) for item in files]
+        )
+
+    def post_review(self, submission: ReviewSubmission) -> None:
         """Post (or update) a single review with batched inline comments.
 
-        If a previous review from this tool exists (identified by ``_MARKER`` in
-        the body), it is updated in-place rather than creating a duplicate.
+        A completed review at a new commit gets a fresh native summary carrying
+        its not-yet-posted inline comments in the same single POST; reruns at
+        that commit update it in-place. Older summaries retain their history.
 
-        The ``diff`` parameter is optional; when omitted the method fetches just
+        ``submission.completed_sha`` drives the reviewed-SHA stamp, re-run
+        inline-comment posting and resolve-on-fix. It is never inferred here: a
+        failure notice posts through the same method with no completed head and
+        must never record "reviewed up to head", or the next run would skip
+        commits nobody reviewed.
+
+        ``submission.diff`` is optional; when omitted the method fetches just
         the PR diff (one ``.diff``-Accept GET — never the full ``get_pr_context``
         fan-out) to build the commentable-line index. With no findings there is
         nothing to anchor, so even that fetch is skipped — a failure notice must
         not re-fetch anything (and must still post when a fetch is exactly what
         failed).
         """
+        findings, summary, diff = submission.findings, submission.summary, submission.diff
+        reviewed_sha = submission.completed_sha
         if diff is None and findings:
-            diff = self._fetch_pr_diff()
+            diff = self._fetch_pr_diff(self._pr_api)
 
         commentable: CommentableLines = build_commentable_lines(diff or "")
         inline, demoted, broad = self._partition_findings(findings, commentable)
         comments = [comment for comment, _finding in inline]
 
         def build_body(demoted_findings: list[ReviewFinding]) -> str:
-            body = (
-                f"{summary}{render_demoted(demoted_findings)}"
-                f"{render_broad(broad)}\n\n{self._marker}"
+            # A watermark is only ever the one appended below, so any in the
+            # content is stripped rather than left for a reader to take as ours.
+            # Only that family: the summary carries the engine's own lenses and
+            # risk markers, and finding prose is already stripped of every one.
+            content = strip_markers(
+                strip_markers(
+                    f"{summary}{render_demoted(demoted_findings)}{render_broad(broad)}",
+                    _REVIEWED_MARKER,
+                ),
+                _REVIEWED_DIFF_MARKER,
             )
-            if self._reviewed_sha:
-                body += f"\n<!-- lgtmaybe-reviewed:{self._reviewed_sha} -->"
+            body = f"{content}\n\n{self._marker}"
+            if reviewed_sha:
+                body += f"\n{reviewed_marker(reviewed_sha)}"
+                if submission.diff_fingerprint:
+                    body += f"\n{reviewed_diff_marker(submission.diff_fingerprint)}"
             return body
 
         body = build_body(demoted)
@@ -357,7 +563,10 @@ class RestGitHubGateway:
 
         reviews_url = f"{self._pr_api}/reviews"
 
-        if existing is not None:
+        new_commit = (
+            existing is not None and reviewed_sha is not None and existing[2] != reviewed_sha
+        )
+        if existing is not None and not new_commit:
             # Update the existing review body (inline comments cannot be changed
             # through this endpoint, but the summary is updated).
             update_url = f"{reviews_url}/{existing[0]}"
@@ -376,38 +585,43 @@ class RestGitHubGateway:
             # PR's current head: an incomplete run stamps no watermark, but the
             # findings its successful calls produced are real and still belong
             # inline — anchoring them to nothing silently dropped them (#443).
-            rejected = self._post_new_inline_comments(
-                inline, self._reviewed_sha or self._anchor_sha()
-            )
+            rejected = self._post_new_inline_comments(inline, reviewed_sha or self._anchor_sha())
             if rejected:
-                body = build_body([*demoted, *rejected])
                 resp = self._client.put(
                     update_url,
                     headers=self._json_headers,
-                    json={"body": body},
+                    json={"body": build_body([*demoted, *rejected])},
                     timeout=_TIMEOUT,
                 )
                 resp.raise_for_status()
-            # A re-run: any of our prior conversations whose finding is now gone
-            # (and whose code changed) is fixed — collapse it. Best-effort, so a
-            # GraphQL hiccup never fails an otherwise-successful review.
-            if self._resolve_fixed:
-                self._resolve_fixed_threads(findings)
         else:
+            # A first post, or a completed review at a new commit: a fresh native
+            # review, which (unlike the update endpoint) carries inline comments —
+            # so a re-run's new findings ride this ONE post rather than one
+            # content-creating call (and notification) each, which GitHub's
+            # secondary rate limit cuts off part-way on a PR with many findings.
+            # A re-run first drops what we already posted, one-for-one. Comments
+            # and completion land atomically: a failed post publishes neither.
+            if new_commit and inline:
+                comments = [c for c, _f in unposted(inline, self._existing_finding_keys())]
             payload: dict[str, Any] = {
                 "body": body,
                 "event": "COMMENT",
                 "comments": comments,
             }
+            if reviewed_sha is not None:
+                payload["commit_id"] = reviewed_sha
             resp = self._post(
                 reviews_url,
                 headers=self._json_headers,
                 json=payload,
                 timeout=_TIMEOUT,
             )
-            if resp.status_code == 422 and inline:
+            if resp.status_code == 422 and comments:
+                # One bad position refuses the whole review; the per-comment path
+                # isolates it (and dedupes again, one-for-one, from scratch).
                 rejected = self._post_new_inline_comments(
-                    inline, self._reviewed_sha or self._anchor_sha()
+                    inline, reviewed_sha or self._anchor_sha()
                 )
                 payload["body"] = build_body([*demoted, *rejected])
                 payload["comments"] = []
@@ -418,6 +632,13 @@ class RestGitHubGateway:
                     timeout=_TIMEOUT,
                 )
             resp.raise_for_status()
+        # A re-run: any of our prior conversations whose finding is now gone
+        # (and whose code changed) is fixed — collapse it. Best-effort, so a
+        # GraphQL hiccup never fails an otherwise-successful review.
+        if existing is not None and self._resolve_fixed:
+            self._resolve_fixed_threads(submission)
+        self._existing_review_entry = None
+        self._existing_review_done = False
 
     def get_file_contents(self, path: str) -> str | None:
         """Return the head-revision text of *path*, or None if it can't be fetched.
@@ -454,11 +675,12 @@ class RestGitHubGateway:
         return self._base_root
 
     def _pr_meta(self) -> Any:
-        """The PR metadata resource, fetched at most once per run.
+        """The PR metadata resource, shared rather than fetched per caller.
 
         The base/head SHAs, the base ref, and the title/body all live in this one
-        GET, and nothing mutates the PR mid-run — so the callers share it rather
-        than each paying their own round trip. A failure is not cached: it raises
+        GET, so the callers share it rather than each paying their own round
+        trip. Only `get_pr_context` reads it afresh, to catch a push that lands
+        while it fetches the diff. A failure is not cached: it raises
         (and the callers that must degrade to None still catch it), so a later
         caller retries rather than inheriting a transient error.
         """
@@ -505,25 +727,44 @@ class RestGitHubGateway:
         the three comments never clobber each other. Adapter-only, beyond the
         frozen port.
         """
-        body = _DIAGRAMMED_MARKER.sub("", body).rstrip()
+        body = strip_markers(body, _DIAGRAMMED_MARKER).rstrip()
         if completed_sha is not None:
-            body = f"{body}\n\n<!-- lgtmaybe-diagrammed:{completed_sha} -->"
+            body = f"{body}\n\n{diagrammed_marker(completed_sha)}"
         self._upsert_marked_comment(body, self._diagram_marker, preserve=_DIAGRAMMED_MARKER)
+
+    def list_conversation_comments(self) -> list[tuple[str, str]]:
+        """Every PR conversation comment as ``(author, body)``, oldest first."""
+        return [
+            (
+                (comment.get("user") or {}).get("login") or "",
+                comment.get("body") or "",
+            )
+            for resp in self._paginate(f"{self._issue_api}/comments?per_page=100")
+            for comment in resp.json()
+        ]
 
     def _upsert_marked_comment(
         self, body: str, marker: str, *, preserve: re.Pattern[str] | None = None
     ) -> None:
         """Post *body* as an issue comment stamped with *marker*, or edit the
-        existing comment carrying that marker in place."""
+        existing comment carrying that marker in place.
+
+        Only a comment the posting actor wrote is edited: anyone can paste our
+        marker, and editing theirs would 403 (failing the run) or write into
+        their comment. An unknown actor edits nothing — a new comment is the
+        safe failure."""
         stamped = f"{body}\n\n{marker}"
         url = f"{self._issue_api}/comments"
+        login = self._login_or_none()
         for resp in self._paginate(f"{url}?per_page=100"):
             for comment in resp.json():
-                if marker in (comment.get("body") or ""):
+                ours = login is not None and _authored_by(comment, login)
+                if ours and marker in (comment.get("body") or ""):
                     if preserve is not None and preserve.search(stamped) is None:
-                        previous = preserve.search(comment.get("body") or "")
-                        if previous is not None:
-                            stamped += f"\n{previous.group(0)}"
+                        # The last stamp: ours is always appended after the body.
+                        previous = list(preserve.finditer(comment.get("body") or ""))
+                        if previous:
+                            stamped += f"\n{previous[-1].group(0)}"
                     patched = self._client.patch(
                         f"{self._api}/issues/comments/{comment['id']}",
                         headers=self._json_headers,
@@ -543,8 +784,9 @@ class RestGitHubGateway:
     def apply_pr_labels(self, labels: list[str]) -> None:
         """Reconcile our managed PR labels to exactly *labels*. Best-effort.
 
-        Only labels this tool owns (the ``review-effort/`` family,
-        ``possible-security-issue``, ``consider-splitting``) are ever removed —
+        Only labels this tool owns (the ``review-effort/`` and ``risk/``
+        families, ``possible-security-issue``, ``consider-splitting``) are ever
+        removed —
         anything a human applied is untouched. Any API failure is logged and
         swallowed: a labelling hiccup must never fail an otherwise-successful
         review. Adapter-only, beyond the frozen port.
@@ -559,7 +801,8 @@ class RestGitHubGateway:
             managed = {
                 name
                 for name in current
-                if name.startswith(EFFORT_PREFIX) or name in (SECURITY_LABEL, SPLITTING_LABEL)
+                if name.startswith((EFFORT_PREFIX, RISK_PREFIX))
+                or name in (SECURITY_LABEL, SPLITTING_LABEL)
             }
             for stale in sorted(managed - set(labels)):
                 # The label name is a single path segment — quote it fully, or
@@ -612,10 +855,11 @@ class RestGitHubGateway:
     def last_reviewed_sha(self) -> str | None:
         """The head SHA covered by our previous review, or None.
 
-        Read back from the hidden ``<!-- lgtmaybe-reviewed:… -->`` marker that
-        ``post_review`` stamps into the summary body. None when there is no
-        prior review, the review predates the marker, or the lookup fails —
-        the caller then runs a full review.
+        Read the hidden ``core.comment.REVIEWED_MARKER`` watermark that
+        ``post_review`` stamps into the summary — the LAST one, since the stamp
+        is appended after the model prose. No prior marker or an HTTP
+        lookup failure returns None, so the caller runs a full review. Invalid
+        authenticated-actor metadata raises instead of authorizing reuse.
         """
         try:
             entry = self._find_existing_review_entry()
@@ -623,9 +867,26 @@ class RestGitHubGateway:
             return None
         if entry is None:
             return None
-        _review_id, body = entry
-        match = _REVIEWED_MARKER.search(body)
-        return match.group(1) if match else None
+        _review_id, body, _commit_id = entry
+        return last_match(_REVIEWED_MARKER, body)
+
+    def last_reviewed_diff(self) -> str | None:
+        """The PR diff fingerprint stamped beside the watermark, or None.
+
+        Read from the same summary as ``last_reviewed_sha`` and only when that
+        summary carries a watermark, so it always describes that head. None on a
+        missing marker or an HTTP failure, and the caller then reviews.
+        """
+        try:
+            entry = self._find_existing_review_entry()
+        except httpx.HTTPError:
+            return None
+        if entry is None:
+            return None
+        _review_id, body, _commit_id = entry
+        if last_match(_REVIEWED_MARKER, body) is None:
+            return None
+        return last_match(_REVIEWED_DIFF_MARKER, body)
 
     def last_completed_sha(self, *, diagram_required: bool) -> str | None:
         """Return the latest head whose required review outputs were posted.
@@ -644,10 +905,11 @@ class RestGitHubGateway:
             for resp in self._paginate(url):
                 for comment in resp.json():
                     body = comment.get("body") or ""
-                    if self._diagram_marker not in body:
+                    if self._diagram_marker not in body or not _authored_by(
+                        comment, self._viewer_login()
+                    ):
                         continue
-                    match = _DIAGRAMMED_MARKER.search(body)
-                    return match.group(1) if match else None
+                    return last_match(_DIAGRAMMED_MARKER, body)
         except httpx.HTTPError:
             return None
         return None
@@ -701,28 +963,15 @@ class RestGitHubGateway:
         """
         self._scan_manifests = enabled
 
-    def set_incremental_scope(self, paths: set[str] | None) -> None:
-        """Restrict resolve-on-fix to threads on *paths* (None = no restriction).
-
-        Set by the incremental-review path with the files actually re-reviewed
-        this run: a finding on any other file is absent from this run's
-        findings only because its hunks weren't in the increment, so its
-        conversation must stay open rather than be spuriously resolved.
-        """
-        self._incremental_paths = paths
-
     def list_active_findings(self) -> list[ActiveFinding]:
         """Read our unresolved finding roots for explicit follow-up validation."""
         active: list[ActiveFinding] = []
-        for node in self._walk_review_threads(
-            "id isResolved isOutdated path comments(first:1){ nodes{ body databaseId } }"
-        ):
+        for node in self._walk_review_threads():
             if node.get("isResolved"):
                 continue
             first = _first_comment(node)
             body = first.get("body", "") or ""
-            fingerprint = FINDING_MARKER.search(body)
-            identity = IDENTITY_MARKER.search(body)
+            fingerprint, identity = stamped_ids(body)
             if fingerprint is None and identity is None:
                 continue
             active.append(
@@ -731,34 +980,20 @@ class RestGitHubGateway:
                     comment_id=first.get("databaseId"),
                     path=node.get("path") or "",
                     body=body,
-                    fingerprint=fingerprint.group(1) if fingerprint else None,
-                    identity=identity.group(1) if identity else None,
+                    fingerprint=fingerprint,
+                    identity=identity,
                     outdated=bool(node.get("isOutdated")),
                 )
             )
         self._active_findings = active
         return active
 
-    def set_validated_fixed_threads(self, thread_ids: set[str]) -> None:
-        """Restrict hybrid resolve-on-fix to explicitly validated thread ids."""
-        self._validated_fixed_thread_ids = set(thread_ids)
-
-    def mark_reviewed(self, head_sha: str | None) -> None:
-        """Prepare the reviewed marker for the next successful review post.
-
-        This setter changes only in-memory request state; GitHub receives the
-        marker atomically inside ``post_review``. The CLI's failure path calls
-        ``mark_reviewed(None)`` so a later failure notice never stamps
-        ``<!-- lgtmaybe-reviewed:... -->`` — a failed run must not move the
-        watermark.
-        """
-        self._reviewed_sha = head_sha
-
     def _anchor_sha(self) -> str | None:
         """The PR's current head SHA, for anchoring re-run inline comments.
 
         The fallback when the completion watermark is absent — i.e. an
-        incomplete run, whose ``mark_reviewed(None)`` correctly suppresses the
+        incomplete run, whose submission names no completed head and so
+        correctly suppresses the
         watermark stamp but must not also suppress the findings the run did
         compute. The head cached by ``get_pr_context``, with the same lazy
         metadata fetch ``get_file_contents`` uses when no context was fetched;
@@ -803,15 +1038,9 @@ class RestGitHubGateway:
         """
         if not inline:
             return []
-        unmatched = self._existing_finding_keys()
         url = f"{self._pr_api}/comments"
         rejected: list[ReviewFinding] = []
-        for comment, finding in inline:
-            keys = finding_keys(comment.get("body", ""))
-            already = next((i for i, e in enumerate(unmatched) if e & keys), None)
-            if already is not None:
-                unmatched.pop(already)  # consumed — it can't absorb a second candidate
-                continue
+        for comment, finding in unposted(inline, self._existing_finding_keys()):
             if head_sha is None:
                 _log.warning(
                     "no head SHA to anchor a new inline comment at %s:%s:%s — "
@@ -867,13 +1096,21 @@ class RestGitHubGateway:
         lines. Only the active marker families are collected, so a thread
         collapsed by resolve-on-fix (its markers rewritten into the resolved
         families) stops suppressing — a finding that comes back posts again.
+
+        Only comments the posting actor wrote count: the identity id is a
+        prose-free hash a PR author can compute and paste ahead of the line it
+        names. An unknown actor counts nothing — a duplicate, never a hidden
+        finding.
         """
+        login = self._login_or_none()
+        if login is None:
+            return []
         url = f"{self._pr_api}/comments?per_page=100"
         posted: list[set[str]] = []
         for resp in self._paginate(url):
             for item in resp.json():
                 keys = finding_keys(item.get("body", "") or "")
-                if keys:
+                if keys and _authored_by(item, login):
                     posted.append(keys)
         return posted
 
@@ -901,13 +1138,12 @@ class RestGitHubGateway:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _walk_review_threads(self, node_fields: str) -> Iterator[dict[str, Any]]:
+    def _walk_review_threads(self) -> Iterator[dict[str, Any]]:
         """Yield every review thread on the PR, following GraphQL pagination.
 
-        ``node_fields`` remains for call-site readability; the first walk fetches
-        the union of every caller's fields and later walks reuse it.
+        The first walk fetches the union of every caller's fields
+        (``_THREAD_NODE_FIELDS``) and later walks reuse the cache.
         """
-        del node_fields
         if self._review_threads_cache is not None:
             yield from self._review_threads_cache
             return
@@ -938,13 +1174,51 @@ class RestGitHubGateway:
         resp.raise_for_status()
         return resp.json()
 
-    def _fetch_pr_diff(self) -> str:
-        """The PR's unified diff — a single GET with the ``.diff`` Accept header."""
+    def list_work_items(self, description: str) -> LinkedWorkItems:
+        """The issues this PR closes, then those its *description* says it is part of.
+
+        Own repository only: the token may read issues elsewhere that this PR's
+        readers cannot. Issues the token may not read are skipped. Raises when the
+        lookup of the closing issues fails for any other reason.
+        """
+        owner, name = self._repo.split("/", 1)
+        data: Any = self._graphql(
+            _CLOSING_ISSUES_QUERY,
+            {"owner": owner, "name": name, "number": self._pr_number},
+            tolerated=("FORBIDDEN", "NOT_FOUND"),
+        )
+        # A refused part of the query comes back as null, at whichever level.
+        for key in ("repository", "pullRequest", "closingIssuesReferences"):
+            data = (data or {}).get(key)
+        closing = [
+            github_style_work_item(node)
+            for node in (data or {}).get("nodes") or []
+            if node
+            and (node.get("repository") or {}).get("nameWithOwner", "").lower()
+            == self._repo.lower()
+        ]
+        return linked_work_items(
+            closing,
+            part_of_numbers(description, self._repo, "github.com"),
+            lambda number: github_style_work_item(self._get_json(f"{self._api}/issues/{number}")),
+        )
+
+    def _fetch_pr_diff(self, url: str) -> str:
+        """The PR's unified diff — a single GET with the ``.diff`` Accept header.
+
+        Raises :class:`DiffUnavailable` on GitHub's 406: the PR is over the 300
+        files / 20,000 lines the diff media type will render, and the body
+        names which (``"Sorry, the diff exceeded the maximum number of files
+        (300)."``). The message rides the exception so the notice can quote
+        the host rather than guess.
+        """
         resp = self._client.get(
-            self._pr_api,
+            url,
             headers={**self._headers, "Accept": "application/vnd.github.v3.diff"},
             timeout=_TIMEOUT,
         )
+        if resp.status_code == 406:
+            raise DiffUnavailable(_diff_refusal_reason(resp))
         resp.raise_for_status()
         return resp.text
 
@@ -954,6 +1228,9 @@ class RestGitHubGateway:
         Deleted/renamed-away files (404) and any other fetch error degrade to
         None so the engine simply reviews the bare diff for that file.
         """
+        path = path.removeprefix("./")
+        if not is_repository_path(path):
+            return None
         # quote() the path, keeping `/` as a real separator: `#` in a filename
         # would otherwise open a client-side URL fragment, truncating the request
         # path and swallowing the `?ref=` query — a request that 404s and reads
@@ -1003,33 +1280,64 @@ class RestGitHubGateway:
             # httpx parses the Link header for us.
             next_url = resp.links.get("next", {}).get("url")
 
-    def _find_existing_review_entry(self) -> tuple[int, str] | None:
-        """Return ``(id, body)`` of the first review carrying our marker, or None.
+    def _find_existing_review_entry(self) -> tuple[int, str, str | None] | None:
+        """Return ``(id, body, commit_id)`` of the latest matching review, or None.
 
-        Follows Link rel=next pagination — a busy PR can hold more than one page
-        of reviews, and missing the marker there would duplicate the review
-        instead of updating it. Memoized for the run: the incremental watermark
-        read and the post both need it, and no review is posted in between.
+        Follows every Link rel=next page. Watermark reads and pre-post lookup
+        share the cached scan; a successful post invalidates it so later reads
+        can find the newly created native summary.
         """
         if self._existing_review_done:
             return self._existing_review_entry
+        login = self._viewer_login()
         for resp in self._paginate(f"{self._pr_api}/reviews?per_page=100"):
             for review in resp.json():
+                if not _authored_by(review, login):
+                    continue
                 body: str = review.get("body", "") or ""
-                if self._marker in body:
+                if self._marker in body and (
+                    self._existing_review_entry is None
+                    or review["id"] > self._existing_review_entry[0]
+                ):
                     review_id: int = review["id"]
-                    self._existing_review_entry = (review_id, body)
-                    self._existing_review_done = True
-                    return self._existing_review_entry
+                    commit_id = review.get("commit_id")
+                    self._existing_review_entry = (
+                        review_id,
+                        body,
+                        commit_id if isinstance(commit_id, str) else None,
+                    )
         self._existing_review_done = True
-        return None
+        return self._existing_review_entry
+
+    def _viewer_login(self) -> str:
+        """The authenticated posting actor's REST login, resolved once per run.
+
+        Raises when GitHub will not say: a caller that would otherwise *reuse*
+        something on the strength of authorship must not guess.
+        """
+        if self._posting_login is None:
+            data = self._graphql("query { viewer { login } }", {})
+            viewer = data.get("viewer") if isinstance(data, dict) else None
+            login = viewer.get("login") if isinstance(viewer, dict) else None
+            if not isinstance(login, str) or not login.strip():
+                raise RuntimeError("GitHub did not identify the authenticated posting actor")
+            self._posting_login = login
+        return self._posting_login
+
+    def _login_or_none(self) -> str | None:
+        """``_viewer_login``, failing closed to None: nothing then counts as ours."""
+        try:
+            return self._viewer_login()
+        except Exception as exc:  # noqa: BLE001 — fail closed (see callers)
+            _log.warning("could not identify the posting actor: %s", exc)
+            return None
 
     # ------------------------------------------------------------------
     # Auto-resolve fixed conversations (GraphQL — the REST review API can't
     # resolve a review thread).
     # ------------------------------------------------------------------
 
-    def _resolve_fixed_threads(self, findings: list[ReviewFinding]) -> None:
+    def _resolve_fixed_threads(self, submission: ReviewSubmission) -> None:
         """Resolve our prior conversations whose finding is gone and code changed.
 
         A thread is "fixed" when neither of its hidden ids (fingerprint or
@@ -1048,9 +1356,16 @@ class RestGitHubGateway:
         fails is logged and the rest still resolve rather than being abandoned
         wherever the loop happened to stop.
         """
+        # No completion watermark, no resolving: an incomplete run (or a failure
+        # notice) is missing findings its failed calls never produced, and those
+        # absences are not evidence of fixes (#747). Azure DevOps gates alike.
+        if submission.completed_sha is None:
+            return
         try:
-            current = current_finding_keys(findings)
-            fixed = self._fixed_threads(current)
+            current = current_finding_keys(submission.findings)
+            fixed = self._fixed_threads(
+                current, submission.validated_fixed_threads, submission.incremental_scope
+            )
         except Exception as exc:  # noqa: BLE001 — best-effort; never fail the review
             _log.warning("auto-resolve of fixed conversations failed: %s", exc)
             return
@@ -1144,52 +1459,57 @@ class RestGitHubGateway:
         """
         open_threads = 0
         try:
-            for node in self._walk_review_threads("isResolved comments(first:1){ nodes{ body } }"):
+            for node in self._walk_review_threads():
                 if node.get("isResolved"):
                     continue
-                if FINDING_MARKER.search(_first_comment(node).get("body", "")):
+                if finding_keys(_first_comment(node).get("body", "") or ""):
                     open_threads += 1
         except Exception as exc:  # noqa: BLE001 — disclosure is never worth a failed review
             _log.warning("counting open finding conversations failed: %s", exc)
             return 0
         return open_threads
 
-    def _fixed_threads(self, current: set[str]) -> list[tuple[str, int | None, str]]:
+    def _fixed_threads(
+        self,
+        current: set[str],
+        validated: frozenset[str] | None,
+        scope: frozenset[str] | None,
+    ) -> list[tuple[str, int | None, str]]:
         """Our unresolved, outdated conversations whose finding is gone.
+
+        ``validated`` is the submission's allowlist (None: no validation ran,
+        so the implicit gone-and-outdated rule applies); ``scope`` the files an
+        incremental run re-reviewed (None: no limit). An incremental run
+        validated its own increment only: a thread on any other file has no
+        fresh evidence behind it (#753).
 
         Each entry is ``(thread_id, opening comment's REST id or None, opening
         comment's body)`` — the comment id/body feed the resolved-marker rewrite.
         """
-        if self._validated_fixed_thread_ids is not None and self._active_findings is not None:
+        if validated is not None and self._active_findings is not None:
             return [
                 (finding.thread_id, finding.comment_id, finding.body)
                 for finding in self._active_findings
-                if finding.thread_id in self._validated_fixed_thread_ids
+                if finding.thread_id in validated and (scope is None or finding.path in scope)
             ]
 
         fixed: list[tuple[str, int | None, str]] = []
-        for node in self._walk_review_threads(
-            "id isResolved isOutdated path comments(first:1){ nodes{ body databaseId } }"
-        ):
+        for node in self._walk_review_threads():
             if node.get("isResolved"):
                 continue
-            if self._validated_fixed_thread_ids is not None:
-                if node.get("id") not in self._validated_fixed_thread_ids:
+            if scope is not None and node.get("path") not in scope:
+                continue
+            if validated is not None:
+                if node.get("id") not in validated:
                     continue
-            else:
-                if not node.get("isOutdated"):
-                    continue
-                if (
-                    self._incremental_paths is not None
-                    and node.get("path") not in self._incremental_paths
-                ):
-                    continue
+            elif not node.get("isOutdated"):
+                continue
             first = _first_comment(node)
             first_body = first.get("body", "")
             keys = finding_keys(first_body)
             if not keys:
                 continue  # not one of ours
-            if self._validated_fixed_thread_ids is None and keys & current:
+            if validated is None and keys & current:
                 continue  # still flagged this run (however worded) — leave it open
             fixed.append((node["id"], first.get("databaseId"), first_body))
         return fixed
@@ -1223,9 +1543,16 @@ class RestGitHubGateway:
         """
         if comment_id is None:
             raise RuntimeError("the resolved finding has no comment id to rewrite")
-        rewritten = body.replace(_ACTIVE_MARKER_PREFIX, _RESOLVED_MARKER_PREFIX).replace(
-            _ACTIVE_IDENTITY_PREFIX, _RESOLVED_IDENTITY_PREFIX
-        )
+        # Only the stamped id block is retired. The suggestion above it is code,
+        # posted verbatim, and may quote an id of ours; rewriting it would change
+        # what a reader applies with one click, and buys nothing, since ids
+        # anywhere but the trailing block are never read.
+        prose, ids = split_stamped_ids(body)
+        if not ids:
+            # Nothing to retire: a PATCH would put the body back unchanged and
+            # leave the finding suppressed, so fail and let the caller reopen.
+            raise RuntimeError("the resolved comment carries no trailing id block to rewrite")
+        rewritten = prose + retire_stamped_ids(ids)
         self._update_review_comment(comment_id, rewritten)
 
     def _restore_comment_active(self, comment_id: int | None, body: str) -> None:
@@ -1259,7 +1586,7 @@ class RestGitHubGateway:
         left a ``THUMBS_DOWN`` reaction: a thread whose opening comment carries
         one of our hidden finding markers AND was downvoted by at least one
         write-access user contributes its fingerprint. On a public repo anyone
-        can react, so an unprivileged 👎 is ignored (see ``_has_repo_write``).
+        can react, so an unprivileged 👎 is ignored (see ``has_repo_write``).
 
         The 👎 reaction is the ONLY learning signal — a resolved thread already
         means "fixed" (handled by resolve-on-fix), never a suppress. Reads only
@@ -1268,13 +1595,10 @@ class RestGitHubGateway:
         suppression time), so a downvote can't hide a serious vulnerability.
         """
         downvoted: set[str] = set()
-        for node in self._walk_review_threads(
-            "comments(first:1){ nodes{ body "
-            "reactions(content: THUMBS_DOWN, first: 50){ nodes{ user{ login } } } } }"
-        ):
+        for node in self._walk_review_threads():
             first = _first_comment(node)
-            match = FINDING_MARKER.search(first.get("body", "") or "")
-            if match is None:
+            fingerprint, _identity = stamped_ids(first.get("body", "") or "")
+            if fingerprint is None:
                 continue  # not one of ours (or a thread with no comments)
             reactors = (first.get("reactions") or {}).get("nodes") or []
             logins: set[str] = set()
@@ -1286,16 +1610,18 @@ class RestGitHubGateway:
             # Only an authorised (write+) reviewer's 👎 counts — on a public
             # repo anyone can react, and an unprivileged reaction must never
             # suppress a finding.
-            if any(self._has_repo_write(login) for login in logins):
-                downvoted.add(match.group(1))
+            if any(self.has_repo_write(login) for login in logins):
+                downvoted.add(fingerprint)
         return downvoted
 
-    def _has_repo_write(self, login: str) -> bool:
+    def has_repo_write(self, login: str) -> bool:
         """Whether *login* has write (or higher) access to the repo.
 
-        Feedback learning only trusts a 👎 from someone who can push. Fails
-        closed — any lookup error (including a 404 for a non-collaborator) means
-        "not authorised", so an unverifiable reactor never suppresses a finding.
+        Feedback learning only trusts a 👎 from someone who can push, and a slash
+        command only runs for one (``cli.execute_comment``). Fails closed — any
+        lookup error (including a 404 for a non-collaborator) means "not
+        authorised", so an unverifiable user never suppresses a finding or runs
+        a command.
         Cached per run since a PR's downvoters repeat across threads.
         """
         cached = self._perm_cache.get(login)
@@ -1311,13 +1637,19 @@ class RestGitHubGateway:
             resp.raise_for_status()
             # The legacy `permission` field collapses maintain→write, triage→read.
             allowed = resp.json().get("permission") in {"admin", "write"}
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
             _log.warning("permission check for %s failed: %s", login, exc)
         self._perm_cache[login] = allowed
         return allowed
 
-    def _graphql(self, query: str, variables: dict[str, Any]) -> Any:
-        """Run one GraphQL operation and return its ``data`` (raising on errors)."""
+    def _graphql(
+        self, query: str, variables: dict[str, Any], *, tolerated: tuple[str, ...] = ()
+    ) -> Any:
+        """Run one GraphQL operation and return its ``data``, raising on errors.
+
+        Errors whose ``type`` is in *tolerated* are logged instead: GitHub sends the
+        rest of the answer beside them, or null.
+        """
         resp = self._post(
             _GRAPHQL_URL,
             headers=self._json_headers,
@@ -1326,8 +1658,11 @@ class RestGitHubGateway:
         )
         resp.raise_for_status()
         payload = resp.json()
-        if payload.get("errors"):
-            raise RuntimeError(f"GraphQL error: {payload['errors']}")
+        errors = payload.get("errors") or []
+        if any(error.get("type") not in tolerated for error in errors):
+            raise RuntimeError(f"GraphQL error: {errors}")
+        if errors:
+            _log.info("GraphQL answered in part: %s", errors)
         return payload["data"]
 
     @staticmethod
@@ -1341,36 +1676,18 @@ class RestGitHubGateway:
     ]:
         """Split findings into inline comments, body-demoted, and broad findings.
 
-        A finding is posted inline only when it is confidently placed
-        (``anchored``) AND its ``(path, line, side)`` is a real commentable diff
-        line. Anything else — an anchor the engine could not match, or a line
-        outside the diff — is demoted rather than posted on a line we can't stand
-        behind: a comment on the wrong line breaks trust faster than one without a
-        precise line. Inline comments anchor by ``line`` + ``side`` (GitHub's
-        recommended params), not the deprecated ``position`` count.
-
-        A ``broad`` finding (reflection tiered it as redesign / infra / contract /
-        needs-verification) is routed to its own group even when it would anchor,
-        so it renders in the collapsed "Broader observations" block instead of
-        cluttering the must-fix inline list.
+        The placement rule is shared (``core.comment.partition_findings``); only
+        the payload here is GitHub's: inline comments anchor by ``line`` +
+        ``side`` (GitHub's recommended params), not the deprecated ``position``
+        count, and the body renders the same way for every host.
         """
-        inline: list[tuple[dict[str, Any], ReviewFinding]] = []
-        demoted: list[ReviewFinding] = []
-        broad: list[ReviewFinding] = []
-        for f in findings:
-            if f.broad:
-                broad.append(f)
-                continue
-            if not f.anchored or (f.path, f.line, f.side) not in commentable:
-                demoted.append(f)
-                continue
-            # Only the position fields are GitHub's; the body is rendered the
-            # same way for every host.
-            comment: dict[str, Any] = {
+
+        def place(f: ReviewFinding) -> dict[str, Any]:
+            return {
                 "path": f.path,
                 "line": f.line,
                 "side": f.side,
                 "body": render_inline_body(f),
             }
-            inline.append((comment, f))
-        return inline, demoted, broad
+
+        return partition_findings(findings, commentable, place)

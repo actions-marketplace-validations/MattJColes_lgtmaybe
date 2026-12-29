@@ -20,19 +20,41 @@ is what makes `pull_request_target` (secrets available) safe on fork PRs.
 - **WHEN** the review runs with repo secrets on a fork PR
 - **THEN** no PR code is fetched other than as API-returned text
 
+#### Scenario: the host will not serve the diff
+- **WHEN** GitHub answers the diff request with 406 (over 300 files or 20,000
+  lines)
+- **THEN** the adapter raises `DiffUnavailable` carrying GitHub's reason, and
+  the CLI posts a "not reviewed" notice with a hidden
+  `<!-- lgtmaybe-skipped -->` marker, stamps nothing complete, and exits zero
+- **AND** a slash command that needs the diff (`/review`, `/improve`, …)
+  takes the same path: the same notice, the same zero exit
+
+#### Scenario: the revision moves while the diff is fetched
+- **WHEN** the adapter reads the base and head commit IDs
+- **THEN** it requests their three-dot comparison and derives paths and deletions
+  from that same diff, even if an intervening push is undone
+- **AND** it retries if either ID changes, raising after three attempts
+- **AND** an unreadable comparison or a file count that disagrees with the
+  captured PR stops the review before posting a check or recording completion
+
 ### Requirement: Posting is idempotent via a hidden marker
 
-Reviews SHALL post as one batched REST review (inline comments + summary),
-with a hidden marker comment enabling in-place updates on re-run — the marker
-also carries the last-reviewed-SHA watermark that drives incremental review.
-When GitHub rejects an individual rerun comment with 422, posting SHALL continue
-and the rejected finding SHALL be preserved in the updated review body. Other
-posting failures SHALL remain fatal.
+Reviews SHALL reuse the latest summary across all pages matching the
+authenticated token actor, provider and model if its native commit matches.
+Fail closed on unknown identity. On a new commit, post a fresh completed
+review there, preserving history and one-for-one inline dedupe. Hidden markers
+carry the watermark and whole diff fingerprint. Only rerun position errors
+(422) are nonfatal.
 <!-- anchor: github.post-review -->
 
 #### Scenario: review re-runs on the same PR
-- **WHEN** a review already exists from a prior run
+- **WHEN** the latest matching review is already bound to the reviewed commit
 - **THEN** the summary is updated in place, not duplicated
+
+#### Scenario: the reviewed commit advances
+- **WHEN** the latest matching review has a different native commit
+- **THEN** one fresh review at the reviewed commit carries the summary and the
+  unposted inline comments, while old summaries remain intact
 
 #### Scenario: an incomplete run re-runs on the same PR
 - **WHEN** the summary carries the hidden incomplete marker and the body update
@@ -43,14 +65,12 @@ posting failures SHALL remain fatal.
 #### Scenario: an incomplete re-run computed findings
 - **WHEN** a re-run stamps no completion watermark but its calls produced new
   findings
-- **THEN** those findings still post inline, anchored to the PR's current head
-  — or, when no head can be resolved, are demoted into the review body — never
-  silently dropped between the summary count and GitHub
+- **THEN** findings post inline at the current head, or demote into the body if
+  no head can be resolved; they are never silently dropped
 
 #### Scenario: GitHub rejects one rerun comment position
 - **WHEN** one new inline comment returns 422 and later comments remain valid
-- **THEN** later comments still post and the rejected finding appears in the
-  review body instead of failing the whole review
+- **THEN** later comments post and the rejected finding appears in the body
 
 #### Scenario: GitHub rejects a rerun comment for another reason
 - **WHEN** an individual comment returns a non-422 error
@@ -58,15 +78,21 @@ posting failures SHALL remain fatal.
 
 ### Requirement: Findings carry fingerprints
 
-Each inline comment SHALL embed two hidden per-finding ids — a fingerprint
-(path + title) and a prose-free identity (path + category + anchor, falling back
-to the line when a finding has no anchor) — and re-run dedupe and resolve-on-fix
-SHALL match on either. The fingerprint alone cannot key them: it hashes model
-prose, and a model rewords the same finding between runs. An identity is not
-unique within a file — two findings from one lens on identical source lines
-share one — so re-run dedupe SHALL match candidates to posted comments
-one-for-one rather than by set membership.
+Each inline comment SHALL embed two hidden per-finding ids — a fingerprint (path + title) and a
+prose-free identity (path + category + anchor, falling back to the line when a finding has no
+anchor) — and re-run dedupe and resolve-on-fix SHALL match on either. The fingerprint alone cannot
+key them: it hashes model prose, and a model rewords the same finding between runs.
 <!-- anchor: github.fingerprint -->
+
+#### Scenario: Repeated source lines
+- **WHEN** two findings from one lens share identical lines and therefore an identity
+- **THEN** match candidates one-for-one to posted comments, never by set membership
+
+#### Scenario: Untrusted markers
+- **WHEN** reading comments or threads for matching or upsert
+- **THEN** count only the posting identity's own. If unknown, count none. Anyone can paste an id, so
+  prefer duplication to hiding a finding. Read ids only after the suggestion fence
+  (`core/comment.stamped_ids`), never from verbatim model suggestions.
 
 #### Scenario: same finding, next run
 - **WHEN** a re-run produces a finding whose fingerprint is already posted
@@ -80,6 +106,15 @@ one-for-one rather than by set membership.
 #### Scenario: a second occurrence of an identical line
 - **WHEN** a re-run flags one more occurrence than is already posted
 - **THEN** the extra occurrence posts rather than being absorbed by its twin
+
+#### Scenario: someone else posts our id first
+- **WHEN** a PR author's comment carries the identity of a finding not yet made
+- **THEN** the finding still posts, and their comment is never edited
+
+#### Scenario: a suggestion carries a forged finding id
+- **WHEN** a posted comment's suggestion carries another finding's ids
+- **THEN** that finding still posts, its thread is not kept open by them, and
+  a 👎 on the comment suppresses only the comment's own finding
 
 ### Requirement: Unanchored findings are demoted, never guessed
 
@@ -97,12 +132,15 @@ floors what is worth demoting.
 
 Every posted finding SHALL carry the lens that raised it and the reflection
 auditor's confidence in its title line — the 0-10 score rendered as a
-percentage — so a GitHub reader can weigh it without leaving the PR. Both halves
-are omitted when absent — no category renders no badge at all, and no score
-renders the lens alone — and the badge is visible prose only, never part of the
-hidden fingerprint/identity markers that key re-run dedupe and resolve-on-fix.
-Inline, demoted, and broad findings SHALL render it identically.
+percentage — so a GitHub reader can weigh it without leaving the PR. Inline,
+demoted, and broad findings SHALL render it identically.
 <!-- anchor: github.finding-badge -->
+
+#### Scenario: Badge visibility
+- **WHEN** the category or score is missing
+- **THEN** omit the badge without a category and show the lens alone without a
+  score. Visible badges never affect hidden fingerprint or identity markers
+  used for rerun dedupe and resolve-on-fix.
 
 #### Scenario: a scored finding from a lens
 - **WHEN** a finding carries a category and a confidence score
@@ -118,15 +156,26 @@ Inline, demoted, and broad findings SHALL render it identically.
 
 ### Requirement: Incremental review is commit-scoped and safe
 
-A follow-up run with a completed-head watermark SHALL review only the compare-API diff since that head and explicitly validate earlier open findings against the new head. The completed watermark SHALL move only after a non-partial review result and, when automatic diagrams are enabled, the current-head diagram have posted; force-push, missing marker, compare failure, and incomplete attempts SHALL fall back to a full review. A run whose head already equals the completed head SHALL make no model calls or duplicate posts. LEFT-side new findings SHALL be dropped and resolution scope SHALL remain limited to findings actually validated.
+Follow-ups SHALL use a linear merge-free compare-API diff from the completed
+head, validating earlier open findings at the new head. Drop new LEFT findings
+and resolve only validated ones. Read the last stamp in each body. Require
+summaries and diagrams from the authenticated GitHub viewer.
 <!-- anchor: github.incremental -->
 
+#### Scenario: Full review fallback
+- **WHEN** a force-push, missing marker, merge, failed compare or incomplete attempt occurs
+- **THEN** review in full. Advance only once the full result and any enabled current-head diagram post.
+
 #### Scenario: a later push follows a complete review
-- **WHEN** the current head is ahead of the completed head
+- **WHEN** `fail_on` is unset and the current head is ahead of the completed head without a merge
 - **THEN** only the compare diff is scanned for new problems and prior open findings are classified against the new head
 
+#### Scenario: validation clears a thread outside the increment
+- **WHEN** validation says `fixed` for a thread on a file the increment did not re-review
+- **THEN** the thread stays open: the increment carries no fresh evidence about it
+
 #### Scenario: the completed head runs again
-- **WHEN** a run starts on the same head recorded as complete
+- **WHEN** a run without `fail_on` starts on the same head recorded as complete
 - **THEN** it succeeds without model calls or GitHub writes
 
 #### Scenario: a review attempt is incomplete
@@ -136,10 +185,21 @@ A follow-up run with a completed-head watermark SHALL review only the compare-AP
 #### Scenario: a review run fails
 - **WHEN** posting fails after review
 - **THEN** the watermark does not move, so nothing is skipped next run
+- **AND** a completed summary is left intact — the failure notice posts only as
+  a PR comment rather than overwriting it
+
+#### Scenario: a finding body carries a forged watermark
+- **WHEN** a demoted or broad finding's text contains `<!-- lgtmaybe-reviewed:<sha> -->`
+- **THEN** strip all hidden lgtmaybe markers from finding titles, bodies and rendered paths.
+  Strip watermark markers from the entire summary, keeping the engine's lenses and risk markers.
+  The next run reads only the stamp the adapter appended.
 
 ### Requirement: Resolving threads is best-effort GraphQL
 
-A follow-up run SHALL classify each earlier active finding as `fixed`, `still_open`, or `uncertain` from structured model output. A finding SHALL be resolved via GraphQL only when the model returns `fixed` and GitHub independently marks its anchored thread outdated; every other or invalid verdict SHALL remain open without repetitive replies. Before resolve, the opening comment's fingerprint and identity markers SHALL be rewritten into disjoint resolved families; a failed resolve SHALL restore the active body, and only a successful resolve may receive one cosmetic reply. Threads remain independently best-effort and identity-wide permission refusal SHALL stop that wave without failing the review.
+Follow-ups SHALL classify earlier active findings via structured output as `fixed`, `still_open` or
+`uncertain`. Resolve independently via GraphQL only if fixed and outdated on GitHub. Before resolution, move
+opening fingerprint and identity stamps into disjoint resolved families without editing suggestions. Restore
+on failure. Only success permits one cosmetic reply. Stop the wave on identity-wide refusal.
 <!-- anchor: github.resolve-fixed -->
 
 #### Scenario: a prior finding is explicitly fixed
@@ -158,6 +218,10 @@ A follow-up run SHALL classify each earlier active finding as `fixed`, `still_op
 - **WHEN** several threads are fixed and one errors mid-resolve
 - **THEN** the remaining threads are still replied to and resolved
 
+#### Scenario: the run did not complete
+- **WHEN** the run stamped no completion watermark (an interrupted or failed run, or a failure notice)
+- **THEN** no thread is resolved: findings the run never produced are not evidence of fixes
+
 #### Scenario: the identity may not resolve threads
 - **WHEN** `resolveReviewThread` is refused for the configured identity
 - **THEN** no reply is posted and no marker is rewritten, so the step is a no-op
@@ -174,9 +238,9 @@ A follow-up run SHALL classify each earlier active finding as `fixed`, `still_op
 
 `list_downvoted_fingerprints` SHALL return the fingerprints of our findings an
 authorised reviewer reacted 👎 (THUMBS_DOWN) to — read via GraphQL from each
-review thread's first comment (its body marker plus the reacting users), with
-each reactor's repo permission checked and failing closed, never persisted
-locally. A write-access thumbs-down is the only suppress signal; an unprivileged
+review thread's first comment (its stamped fingerprint plus the reacting
+users), with each reactor's repo permission checked and failing closed, never
+persisted locally. A write-access thumbs-down is the only suppress signal; an unprivileged
 reaction and a resolved thread are not.
 <!-- anchor: github.feedback -->
 
@@ -207,24 +271,43 @@ lockfile joins the lockfile set rather than the generated-path patterns.
 - **WHEN** the PR changes `uv.lock`
 - **THEN** it is skipped and never counts against `max_files`
 
+#### Scenario: a source file is shown only as binary
+- **WHEN** a reviewable file's patch holds a binary marker instead of hunks, and
+  its extension is not an expected binary format
+- **THEN** the summary names it as not reviewed; the run stays complete
+
 ### Requirement: Labels touch only our own families
 
 Labels SHALL derive from data the review already computed — with `pr_labels`
-on: `review-effort/1-5`, `possible-security-issue`, `consider-splitting` —
-and reconciliation SHALL touch only lgtmaybe's own label families —
-best-effort, never failing the review.
+on: `review-effort/1-5`, `possible-security-issue`, `consider-splitting`, and,
+when risk assessment is enabled, `risk/<level>` — and reconciliation SHALL
+touch only lgtmaybe's own label families — best-effort, never failing the
+review.
 <!-- anchor: github.labels -->
+
+#### Scenario: Risk changed
+- **WHEN** a run reports a new level or no level
+- **THEN** replace the previous `risk/` label with the sole current one or
+  remove it if absent
 
 #### Scenario: repo has unrelated labels
 - **WHEN** labels are reconciled
 - **THEN** labels outside lgtmaybe's families are never added or removed
 
+#### Scenario: risk level changes between pushes
+- **WHEN** a PR labelled `risk/medium` is re-reviewed and assessed `high`
+- **THEN** `risk/medium` is removed and `risk/high` is added
+
+#### Scenario: risk assessment disabled
+- **WHEN** `pr_labels` is on, `risk.enabled` is false, and the PR carries `risk/high` from an earlier run
+- **THEN** no `risk/` label is added and `risk/high` is removed
+
 ### Requirement: Merge-gate rides a Check Run, never approval state
 
 With `fail_on` set, after posting the review the adapter SHALL create a
-completed Check Run on the PR head SHA whose conclusion is `failure` when any
-surviving finding is at or above `fail_on`, else `success` — so teams can make
-it a required check in branch protection. Enforcement rides the Check Run;
+completed Check Run on the PR head SHA concluding `failure` when a surviving
+finding is at or above `fail_on` or the review is incomplete, else `success`,
+so teams can require it in branch protection. Enforcement rides the Check Run;
 approval state is never set. `fail_on` unset (default) creates no check run.
 <!-- anchor: github.check-run -->
 
@@ -233,8 +316,19 @@ approval state is never set. `fail_on` unset (default) creates no check run.
 - **THEN** the Check Run is created with conclusion `failure`
 
 #### Scenario: no finding meets the threshold
-- **WHEN** `fail_on` is set and no surviving finding reaches it
+- **WHEN** `fail_on` is set, the review is complete and no surviving finding reaches it
 - **THEN** the Check Run is created with conclusion `success`
+
+#### Scenario: a review call failed or was skipped
+- **WHEN** `fail_on` is set and the review is incomplete
+- **THEN** the conclusion is `failure`, never `neutral`, and the title says the
+  review was incomplete and counts the blocking findings so far
+
+#### Scenario: an earlier commit introduced the blocking finding
+- **WHEN** `fail_on` is set and a later push does not touch the flagged code,
+  whether `incremental` is auto or true
+- **THEN** every head is reviewed against the whole pull request, never skipped;
+  the compare diff only validates and scopes the resolution of earlier findings
 
 ### Requirement: App-authenticated activity carries one identity
 
@@ -271,6 +365,12 @@ Posting SHALL be ordered so the review lands before any comment lgtmaybe emits.
 - **THEN** that run's concurrency group differs from the active
   `pull_request_target` review's, and at job scope an author failing the guard
   does not enter a group at all
+
+#### Scenario: a title or description edit arrives mid-review
+
+- **WHEN** an `edited` event that leaves the base branch alone starts a run
+- **THEN** it starts no job, and at workflow scope its group is its own, so it
+  cancels no review
 
 #### Scenario: a newer push arrives mid-review
 

@@ -30,7 +30,7 @@ def test_windows_exe_workflow_builds_smokes_and_uploads() -> None:
     assert "workflow_call:" in text
     assert "workflow_dispatch:" in text
     assert job["runs-on"] == "windows-latest"
-    assert "uv run pyinstaller packaging/pyinstaller/lgtmaybe.spec" in runs
+    assert "uv run --no-sync pyinstaller packaging/pyinstaller/lgtmaybe.spec" in runs
     for command in ("--help", "config path", "review --help", "--version"):
         assert command in runs
     assert "gh release upload" in runs
@@ -122,3 +122,45 @@ def test_release_please_sequences_pypi_before_homebrew() -> None:
     # And a failed publish must skip the gate rather than push an uninstallable
     # formula: no `always()` in the job's condition.
     assert "always()" not in jobs["homebrew"]["if"]
+
+
+def test_winget_waits_for_the_token_rate_limit_before_submitting() -> None:
+    """wingetcreate's first call spends WINGET_TOKEN's hourly REST quota.
+
+    The 2.15.1 release failed with "GitHub API rate limit exceeded" on that
+    call: the token owner's quota was spent. Reading /rate_limit costs nothing,
+    so the job checks it with the same token and waits for the reset rather
+    than failing the release.
+    """
+    _text, workflow = read_workflow("winget.yml")
+    job = workflow["jobs"]["publish"]
+    names = [step["name"] for step in job["steps"]]
+    steps = {step["name"]: step for step in job["steps"]}
+    wait = steps["Wait for WINGET_TOKEN's rate limit"]
+
+    assert names.index("Wait for WINGET_TOKEN's rate limit") < names.index("Submit winget update")
+    assert wait["if"] == "steps.package.outputs.exists == 'true'"
+    # The quota that runs out is the PAT owner's, not the job's GITHUB_TOKEN.
+    assert wait["env"]["GH_TOKEN"] == "${{ secrets.WINGET_TOKEN }}"
+    assert "gh api rate_limit" in wait["run"]
+    assert "resources.core" in wait["run"]
+    assert "Start-Sleep" in wait["run"]
+    # A failed read must fail loudly, not fall through to a doomed submission.
+    assert "$LASTEXITCODE" in wait["run"]
+    assert "throw" in wait["run"]
+
+
+def test_portable_entry_checks_js_without_starting_the_review_cli() -> None:
+    import subprocess
+    import sys
+
+    entry = _ROOT / "packaging" / "pyinstaller" / "entry.py"
+    for source, expected in [(b"const x = 1;", 0), (b"const x = ;", 1)]:
+        result = subprocess.run(
+            [sys.executable, str(entry), "--internal-check-js", "javascript", "0", "0", "edit"],
+            input=source,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == expected, result.stderr

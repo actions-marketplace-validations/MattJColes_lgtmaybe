@@ -10,18 +10,23 @@ byte-identical whether the feature fires or not.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from lgtmaybe.core.models import (
     PRContext,
     Provider,
+    ProviderResult,
     ReviewCategory,
     ReviewConfig,
+    ReviewFinding,
     ReviewPreset,
+    Severity,
 )
+from lgtmaybe.core.ports import Message
 from lgtmaybe.engine import LLMReviewEngine
-from lgtmaybe.engine.engine import _build_lenses
+from lgtmaybe.engine.lenses import _build_lenses
 from lgtmaybe.engine.redact import REDACTED_PLACEHOLDER
 from tests.fakes import FakeProvider
 
@@ -81,6 +86,33 @@ def _write_kiro_spec(root: Path, slug: str = "payment-links", body: str | None =
     )
 
 
+def _write_openspec_change(
+    root: Path, slug: str, *, deltas: tuple[str, ...] = (), body: str = "placeholder\n"
+) -> None:
+    change_dir = root / "openspec" / "changes" / slug
+    change_dir.mkdir(parents=True, exist_ok=True)
+    (change_dir / "proposal.md").write_text(body, encoding="utf-8")
+    (change_dir / "tasks.md").write_text("- [ ] 1.1 Do the thing\n", encoding="utf-8")
+    for capability in deltas:
+        delta = change_dir / "specs" / capability
+        delta.mkdir(parents=True, exist_ok=True)
+        (delta / "spec.md").write_text(body, encoding="utf-8")
+
+
+class _SpecLensProvider(FakeProvider):
+    """Reports *finding* on the spec lens call and nothing on the others."""
+
+    def __init__(self, finding: ReviewFinding) -> None:
+        super().__init__(findings=[])
+        self._spec_only = FakeProvider(findings=[finding])
+
+    def complete(self, messages: list[Message], model: str, **opts: Any) -> ProviderResult:
+        empty = super().complete(messages, model, **opts)
+        if "## Spec" in _prompts_of({"messages": messages}):
+            return self._spec_only.complete(messages, model, **opts)
+        return empty
+
+
 def _prompts(provider: FakeProvider) -> str:
     return "\n".join(str(m.get("content", "")) for c in provider.calls for m in c["messages"])
 
@@ -90,15 +122,15 @@ class TestLensConstruction:
         lenses = _build_lenses(_cfg(), has_intent=False, has_spec=False)
         assert ReviewCategory.spec.value not in [lens.id for lens in lenses]
 
-    def test_fast_preset_adds_a_fifth_call_when_a_spec_matches(self) -> None:
-        """Four calls is the fast preset's promise for the everyday case. A
+    def test_fast_preset_adds_a_sixth_call_when_a_spec_matches(self) -> None:
+        """Five calls is the fast preset's promise for the everyday case. A
         matched spec is not that case, and its block is too big to bolt onto the
         correctness call that already carries the stated intent."""
-        four = _build_lenses(_cfg(), has_intent=True, has_spec=False)
-        five = _build_lenses(_cfg(), has_intent=True, has_spec=True)
+        everyday = _build_lenses(_cfg(), has_intent=True, has_spec=False)
+        with_spec = _build_lenses(_cfg(), has_intent=True, has_spec=True)
 
-        assert len(four) == 4
-        assert [lens.id for lens in five] == [lens.id for lens in four] + ["spec"]
+        assert len(everyday) == 5
+        assert [lens.id for lens in with_spec] == [lens.id for lens in everyday] + ["spec"]
 
     def test_only_the_spec_lens_carries_spec(self) -> None:
         lenses = _build_lenses(_cfg(), has_intent=True, has_spec=True)
@@ -130,6 +162,34 @@ class TestSpecBlockDelivery:
         assert len(carrying) == 1, "exactly one call may pay for the spec block"
         assert "## Spec" in _prompts_of(carrying[0])
 
+    def test_the_audit_of_a_spec_finding_sees_the_spec(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The auditor is told to judge whether a spec mismatch is real, so it must
+        be shown the requirement, and which changed files the diff leaves out."""
+        _write_kiro_spec(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        finding = ReviewFinding(
+            path="src/links/service.py",
+            line=1,
+            severity=Severity.high,
+            title="Expire links after 30 days",
+            body="The specification requires a 30-day expiry.",
+            category=ReviewCategory.spec,
+        )
+        provider = _SpecLensProvider(finding)
+        ctx = _ctx(
+            head_branch="payment-links",
+            changed_files=["src/links/service.py", "package-lock.json"],
+        )
+
+        LLMReviewEngine(provider).review(ctx, _cfg(reflect=True))
+
+        (audit,) = [c for c in provider.calls if "Findings (indexed from 0)" in _prompts_of(c)]
+        prompt = _prompts_of(audit)
+        assert "SHALL expire in 30 days" in prompt
+        assert "package-lock.json" in prompt
+
     def test_no_spec_system_means_no_spec_call_and_no_spec_bytes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -141,7 +201,7 @@ class TestSpecBlockDelivery:
         prompts = _prompts(provider)
         assert "SPEC_START" not in prompts
         assert "committed-specification" not in prompts
-        assert len(provider.calls) == 4
+        assert len(provider.calls) == 5
 
     def test_the_lens_can_be_turned_off(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -153,7 +213,7 @@ class TestSpecBlockDelivery:
         LLMReviewEngine(provider).review(_ctx(head_branch="payment-links"), _cfg(spec_review=False))
 
         assert "SPEC_START" not in _prompts(provider)
-        assert len(provider.calls) == 4
+        assert len(provider.calls) == 5
 
     def test_a_spec_the_pr_adds_is_read_from_its_head_text(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -316,7 +376,7 @@ class TestSpecAddedByThePR:
 
         prompts = _prompts(provider)
         assert "WHEN a link is created THEN it SHALL expire" in prompts
-        assert len(provider.calls) == 5
+        assert len(provider.calls) == 6
 
     def test_an_unrelated_changed_markdown_file_invents_no_spec(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -335,4 +395,137 @@ class TestSpecAddedByThePR:
         )
 
         assert "SPEC_START" not in _prompts(provider)
-        assert len(provider.calls) == 4
+        assert len(provider.calls) == 5
+
+
+class TestActiveChangesAreNotEvidence:
+    """A repository with change proposals in flight is not a PR delivering them.
+    Selecting on that alone made every PR in such a repository run the spec lens
+    against whichever proposals sort first — and, once the first of those filled
+    the budget, report the second as unfit."""
+
+    def test_an_unrelated_pr_in_a_repo_with_active_changes_runs_no_spec_lens(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_openspec_change(tmp_path, "add-shared-connectors")
+        _write_openspec_change(tmp_path, "bound-model-reads")
+        monkeypatch.chdir(tmp_path)
+        provider = FakeProvider(findings=[])
+
+        _findings, summary = LLMReviewEngine(provider).review(
+            _ctx(title="fix(infra): stop a deploy from racing a stopped cluster"), _cfg()
+        )
+
+        assert "SPEC_START" not in _prompts(provider)
+        assert len(provider.calls) == 5
+        assert "spec budget" not in summary
+
+
+class TestOverBudgetSpec:
+    """A spec that matched and could not be sent is a lens the round should have
+    run and did not — the summary says so. Silence is right for "nothing
+    matched"; it is wrong here, because a gate reading the summary would count
+    the round complete."""
+
+    # Far over any budget however tokens are counted (the exact encoder, or the
+    # ~3-chars-per-token fallback when it cannot be fetched).
+    _HUGE = "1. WHEN a link is created THEN it SHALL expire in 30 days\n" * 20_000
+
+    def _write_huge_kiro_spec(self, root: Path, slug: str) -> None:
+        spec_dir = root / ".kiro" / "specs" / slug
+        spec_dir.mkdir(parents=True)
+        (spec_dir / "requirements.md").write_text(self._HUGE, encoding="utf-8")
+        (spec_dir / "tasks.md").write_text(self._HUGE, encoding="utf-8")
+
+    def test_a_matched_spec_that_fits_nothing_skips_the_lens_with_a_notice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._write_huge_kiro_spec(tmp_path, "payment-links")
+        monkeypatch.chdir(tmp_path)
+        provider = FakeProvider(findings=[])
+
+        _findings, summary = LLMReviewEngine(provider).review(
+            _ctx(head_branch="payment-links"), _cfg(max_input_tokens=80_000)
+        )
+
+        assert "SPEC_START" not in _prompts(provider)
+        assert len(provider.calls) == 5
+        assert "`.kiro/specs/payment-links` matches this PR" in summary
+        assert "fit the spec budget (10000 tokens" in summary
+        assert "the spec lens was skipped" in summary
+
+    def test_a_spec_that_fits_beside_one_that_does_not_still_runs_and_names_the_gap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_kiro_spec(tmp_path, "payment-links")
+        self._write_huge_kiro_spec(tmp_path, "payment-refunds")
+        monkeypatch.chdir(tmp_path)
+        provider = FakeProvider(findings=[])
+
+        _findings, summary = LLMReviewEngine(provider).review(
+            _ctx(title="deliver payment-links and payment-refunds"),
+            _cfg(max_input_tokens=80_000),
+        )
+
+        assert len(provider.calls) == 6
+        assert "`.kiro/specs/payment-refunds` matches this PR" in summary
+        assert "judged the diff against the rest only" in summary
+
+    def test_a_spec_within_budget_raises_no_notice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_kiro_spec(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        provider = FakeProvider(findings=[])
+
+        _findings, summary = LLMReviewEngine(provider).review(
+            _ctx(head_branch="payment-links"), _cfg()
+        )
+
+        assert "spec budget" not in summary
+
+    def test_a_spec_crowded_out_by_a_higher_ranked_one_is_not_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Selected specs share one budget and one file cap, spent in rank order.
+        A spec that got nothing because the one ahead of it took the lot could
+        have fit — saying "none of its files fit the spec budget" would be false,
+        and the lever that notice names (split it, raise the budget) is the wrong
+        one. That is rank order working, and it is logged, not reported."""
+        # Nine small files: the first bundle alone exhausts the eight-file cap.
+        _write_openspec_change(tmp_path, "add-billing", deltas=tuple(f"cap-{n}" for n in range(7)))
+        _write_openspec_change(tmp_path, "add-refunds")
+        monkeypatch.chdir(tmp_path)
+        provider = FakeProvider(findings=[])
+
+        _findings, summary = LLMReviewEngine(provider).review(
+            _ctx(title="deliver add-billing and add-refunds"), _cfg(max_input_tokens=80_000)
+        )
+
+        assert len(provider.calls) == 6
+        assert "add-billing" in _prompts(provider)
+        assert "spec budget" not in summary
+
+
+def test_nested_openspec_reaches_only_the_spec_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = tmp_path / "documents/openspec/specs/documents/spec.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("ExportDocument shall insert one blank line.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    provider = FakeProvider(findings=[])
+    path = "documents/documents.py"
+    ctx = _ctx(diff=_DIFF.replace("src/links/service.py", path), changed_files=[path])
+
+    LLMReviewEngine(provider).review(ctx, _cfg())
+
+    prompts = [_prompts_of(call) for call in provider.calls]
+    (spec_prompt,) = [prompt for prompt in prompts if "## Spec" in prompt]
+    assert "===SPEC_START===" in spec_prompt
+    assert "insert one blank line" in spec_prompt
+    siblings = [prompt for prompt in prompts if "## Spec" not in prompt]
+    assert len(siblings) == 5
+    for prompt in siblings:
+        assert "SPEC_START" not in prompt
+        assert "insert one blank line" not in prompt

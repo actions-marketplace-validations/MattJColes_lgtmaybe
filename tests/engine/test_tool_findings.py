@@ -24,7 +24,6 @@ from lgtmaybe.core.models import (
 )
 from lgtmaybe.engine.redact import redact
 from lgtmaybe.engine.static_analysis import (
-    MAX_SCAN_FINDINGS,
     ToolFinding,
     mode_for,
     tool_review_findings,
@@ -83,6 +82,18 @@ def test_anchor_is_the_corpus_line() -> None:
     assert finding.anchor == "x = 1"
 
 
+def test_anchor_counts_lines_on_newline_only() -> None:
+    """Tools number lines by ``\\n``, as ``core/diffparse`` does; ``splitlines``
+    also breaks on a form feed, so a ``^L`` page break shifted every anchor below
+    it onto the wrong source line."""
+    corpus = {"src/app.py": "import os\n\x0c\nx = 1\n"}
+
+    (finding,) = tool_review_findings([_finding(line=3)], corpus)
+
+    assert finding.anchor == "x = 1"
+    assert tool_review_findings([_finding(line=4)], corpus) == []
+
+
 def test_anchor_is_redacted_so_it_matches_the_redacted_diff() -> None:
     """Not just safety — anchoring does not work without it.
 
@@ -106,15 +117,17 @@ def test_finding_for_a_file_with_no_corpus_text_is_dropped() -> None:
     assert tool_review_findings([_finding(path="other.py")], CORPUS) == []
 
 
-def test_findings_are_capped_most_severe_first() -> None:
-    """Direct posts bypass the hint cap; without one, a noisy pack floods the PR."""
-    lows = [_finding(rule=f"low-{i}", severity=Severity.low) for i in range(MAX_SCAN_FINDINGS)]
-    criticals = [_finding(rule="crit", severity=Severity.critical)]
+def test_findings_map_uncapped_the_engine_scopes_before_capping() -> None:
+    """The cap is applied by the engine AFTER it scopes scan findings to the
+    diff: capping here spent the cap on off-diff hits the engine was about to
+    drop, starving the one new hit the PR actually added (issue #751). The
+    mapping itself must return every finding with a valid anchor."""
+    hits = [_finding(rule=f"r{i}") for i in range(60)]
 
-    kept = tool_review_findings(lows + criticals, CORPUS)
+    kept = tool_review_findings(hits, CORPUS)
 
-    assert len(kept) == MAX_SCAN_FINDINGS
-    assert kept[0].severity is Severity.critical
+    assert len(kept) == 60
+    assert all(f.anchor for f in kept)
 
 
 def test_a_secret_in_tool_output_never_reaches_the_finding() -> None:
@@ -132,21 +145,43 @@ def test_a_secret_in_tool_output_never_reaches_the_finding() -> None:
     assert "AKIAIOSFODNN7EXAMPLE" not in finding.model_dump_json()
 
 
-def test_deterministic_tools_default_to_posting_and_interpretive_ones_to_hinting() -> None:
+def test_static_analysis_is_on_by_default() -> None:
+    """On by default: a minimal install has no tools, so it degrades to nothing."""
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
 
+    assert cfg.static_analysis.enabled is True
+
+
+def test_every_tool_defaults_to_hint_mode() -> None:
+    """One path for every tool: the model sees each deterministic hit in context
+    and confirms, contextualises or discards it. Nothing posts directly unless
+    the user opts a tool into ``finding`` mode."""
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
+
+    assert {tool: mode_for(tool, cfg) for tool in StaticAnalysisTool} == {
+        tool: ToolMode.hint for tool in StaticAnalysisTool
+    }
+
+
+def test_finding_mode_is_an_explicit_per_tool_opt_in() -> None:
+    cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
+    sa = cfg.static_analysis.model_copy(
+        update={"tool_mode": {StaticAnalysisTool.gitleaks: ToolMode.finding}}
+    )
+    cfg = cfg.model_copy(update={"static_analysis": sa})
+
     assert mode_for(StaticAnalysisTool.gitleaks, cfg) is ToolMode.finding
-    assert mode_for(StaticAnalysisTool.ruff, cfg) is ToolMode.hint
+    assert mode_for(StaticAnalysisTool.zizmor, cfg) is ToolMode.hint
 
 
 def test_tool_mode_overrides_the_built_in_default() -> None:
     cfg = ReviewConfig(provider=Provider.ollama, model="llama3")
     sa = cfg.static_analysis.model_copy(
-        update={"tool_mode": {StaticAnalysisTool.gitleaks: ToolMode.hint}}
+        update={"tool_mode": {StaticAnalysisTool.ruff: ToolMode.finding}}
     )
     cfg = cfg.model_copy(update={"static_analysis": sa})
 
-    assert mode_for(StaticAnalysisTool.gitleaks, cfg) is ToolMode.hint
+    assert mode_for(StaticAnalysisTool.ruff, cfg) is ToolMode.finding
 
 
 def test_a_custom_lens_cannot_impersonate_a_scan_tool() -> None:

@@ -65,7 +65,10 @@ class TestModelCallBudgets:
         """The soft whole-review deadline must stay at least 2× the most generous
         per-call budget, so one slow gateway/local call can never eat the run."""
         slowest = max(default_timeout_for(p) for p in Provider)
-        assert ReviewConfig(provider=Provider.openai, model="m").max_review_seconds >= 2 * slowest
+        assert (
+            ReviewConfig(provider=Provider.openai, model="m").limits.max_review_seconds
+            >= 2 * slowest
+        )
 
 
 class TestDocumentedProviderDefaults:
@@ -144,9 +147,9 @@ class TestSupportingBudgets:
         assert _CLONE_TIMEOUT >= 300
 
     def test_static_analysis_tools_get_three_minutes(self) -> None:
-        from lgtmaybe.engine.static_analysis import _TOOL_TIMEOUT
+        from lgtmaybe.engine.static_analysis import TOOL_TIMEOUT
 
-        assert _TOOL_TIMEOUT >= 180
+        assert TOOL_TIMEOUT >= 180
 
     def test_astgrep_scan_gets_a_minute(self) -> None:
         from lgtmaybe.engine.astgrep import _SCAN_TIMEOUT
